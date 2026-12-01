@@ -1,0 +1,15 @@
+# Build artifacts & compiled app bundle
+build/
+
+# macOS Finder / editor metadata
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Xcode / SwiftPM scratch files
+.swiftpm/
+.build/
+*.xcodeproj
+xcuserdata/
+DerivedData/
