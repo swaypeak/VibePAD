@@ -14,15 +14,19 @@ Built off [`os6/nospeaker`](https://github.com/os6/nospeaker)'s `MultitouchSuppo
 - **Bass Only** — Deep sub-bass bed (`62–100 Hz`) paired with a pitch-dropping kick thump (`62–142 Hz`).
 - **Rhythm** — Full drum pocket blending deep kicks with crisp snare/clap taps (`170–204 Hz`).
 - **Rhythm + Bass** — Dual-layer tactile groove separating deep 808/kick weight and crisp rhythmic snaps simultaneously.
-- **Lyrics** — Vocals-only warm articulation. Uses stereo **Mid-Side** center extraction (`280 Hz–3.2 kHz`) with percussion/drum rejection and live **F1 & F2 formant** tracking compressed into a warm electronic-beat hum (`125–420 Hz` F1 + `430–1,280 Hz` F2) with zero harsh high-frequency screech.
-- **Full Song** — Combines sub-bass/kick punch, rhythmic accents, and warm F1/F2 vocal shaping together.
+- **Lyrics** — Maximum real-time vocal articulation (pushed off `nospeaker`). Uses a `21.3 ms` (1024-pt) phoneme window, Wiener stereo **Mid-Side** center isolation, 512-pt **Boersma Hann-normalized autocorrelation + octave-proof harmonic-minus-valley comb** pitch (`f0`) tracking, tilt-matched **Harmonic-Comb + 12 kHz Order-14 LPC** ordered formant extraction (`F1 < F2 < F3`), onset-reset 3-frame median filtering, upward speech compression (`pow 0.45`, crisp `4 ms / 18 ms` attack/release), frequency-compensated pitch-synchronous glottal actuation (`1.15x` Gaussian overlap-add), and full-band `2.6–8.2 kHz` center sibilance/plosive bursts (`s/sh/t/k/p/f/ch`).
+- **Full Song** — Weaves deep sub-bass/kick punch (`62–132 Hz`) right alongside pitch-synchronous vocal formants (`F1 + F2`), transitioning seamlessly to punchy bass+rhythm during instrumental breaks.
 - **Subtle** — Featherweight background pulse designed for focus, coding, or writing.
 
-### Multi-Finger **Draw** Mode
-- Dedicated **Draw** toggle (`Feel your drawings (disables trackpad)`) pauses music-sync haptics and audio capture, then tracks up to 10 simultaneous fingers via `MultitouchSupport` contact frames (with pointer fallback).
-- Slow strokes feel like a fine textured pencil grain; fast strokes glide smoothly; touch size warms the tone; multiple fingers layer richer harmonic texture—and vibration stops immediately when your fingers stop or lift.
+### Multi-Finger **Draw** Mode (2 Textures) & **App Focus**
+- **Draw** toggle with a compact Apple-style bubble dropdown right beside it (`Regular`, `Micro-Clicks`), tracking up to 10 simultaneous fingers via `MultitouchSupport` contact frames (with pointer fallback):
+  - **Regular** — Full V1 multi-finger draw feel: adaptive pencil grain on slow strokes blending into lush resonant glides on fast strokes.
+  - **Micro-Clicks** — Crisp discrete mechanical detent ticks triggered at fixed physical travel intervals.
+- **App Focus** toggle with a compact Apple-style bubble dropdown (`Playing Now`, `Apple Music`, `Spotify`, `YouTube`) powered by event-driven CoreAudio process taps (`CATapDescription(stereoMixdownOfProcesses:)`):
+  - Isolates only the chosen player (blocking notification chimes, alerts, and other apps) and completely tears down the audio tap for **0% CPU** whenever that app isn't playing.
 
 ### Tactile Polish, Themes & Smart Automation
+- **Ringtone Vibration Sync** — Event-driven CoreAudio process monitor (`kAudioHardwarePropertyProcessObjectList` + `kAudioProcessPropertyIsRunningOutput`/`Input`) detects incoming calls (FaceTime, iPhone Continuity, Zoom, Discord, WhatsApp, Teams, Slack) and taps the ringing process directly so the trackpad vibrates 1:1 with your ringtone.
 - **Animated Peace-Sign Menu Bar Icon** — Template vector icon adapting automatically to light/dark menu bars, driven by a coupled harmonic micro-oscillation when active and zero timers/redraws when idle or paused.
 - **3 Live Themes (`@AppStorage`)** — Switch instantly via 3 small circular swatches:
   1. **Black & White** — Obsidian `#000000` background, white typography, monochrome controls.
@@ -44,8 +48,8 @@ Built off [`os6/nospeaker`](https://github.com/os6/nospeaker)'s `MultitouchSuppo
 ## Hardware Safety Guarantees
 
 - **Hard Ceiling:** `hardMaxLevel` is strictly capped at `0.90` so the Force Touch Taptic Engine is never overdriven past normal operating strength.
-- **Normalized Tones:** All multi-tone actuation dictionaries normalize amplitudes to sum to `1.0` (preventing driver stalling) and clamp durations to `8–40 ms`.
-- **Safe Frequency Windows:** Bass, rhythm, subtle, and draw modes are strictly clamped to `60–215 Hz`; warm vocal formant modes (`Lyrics` and `Full Song`) are capped at `≤ 1,400 Hz`.
+- **Normalized Tones:** All multi-tone actuation dictionaries normalize amplitudes to sum to `1.0` (preventing driver stalling) and clamp durations safely to `2.6–40 ms`.
+- **Safe Frequency Windows:** Bass, rhythm, subtle, draw, and ringtone modes are strictly clamped to `60–215 Hz`; pitch-synchronous vocal formant modes (`Lyrics` and `Full Song`) are capped at `≤ 4,200 Hz`.
 - **Clean Teardown:** Properly closes `MTActuatorClose` and stops audio taps on sleep/quit.
 
 ---

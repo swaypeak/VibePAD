@@ -1,5 +1,7 @@
 # Build artifacts & compiled app bundle
 build/
+V1/
+V2/
 
 # macOS Finder / editor metadata
 .DS_Store

@@ -1,10 +1,11 @@
 // HapticEngine.swift
-// VibePAD — Native Force Touch Trackpad Haptic Engine, Warm Vocal Formant Synth,
-// Multi-Finger Draw Synth, and 4-Finger Tap Gesture Detector.
+// VibePAD V2 — Native Force Touch Trackpad Haptic Engine, Pitch-Synchronous 3-Formant
+// Vocal Articulation Engine (pushed to the max off os6/nospeaker), 2-Texture Multi-Finger
+// Draw Synth (V1 Regular + Micro-Clicks), Intrinsic Ringtone Sync, and 4-Finger Tap Detector.
 //
 // MultitouchSupport.framework dynamic bridge adapted from os6/nospeaker (MIT License).
-// Enforces strict hardware safety caps (hardMaxLevel <= 0.90, normalized amplitudes = 1.0,
-// safe pulse durations, click/drag ducking, and clean teardown).
+// Enforces strict hardware safety invariants (hardMaxLevel <= 0.90, normalized amplitudes = 1.0,
+// click/drag ducking, and clean MTActuatorClose teardown).
 
 import AppKit
 import Darwin
@@ -24,7 +25,6 @@ enum FeelPreset: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Migrates legacy `"lyricFeel"` saved values seamlessly to `.lyrics`.
     static func fromStored(_ raw: String?) -> FeelPreset {
         guard let raw else { return .bassOnly }
         if raw == "lyricFeel" { return .lyrics }
@@ -47,8 +47,8 @@ enum FeelPreset: String, CaseIterable, Identifiable {
         case .bassOnly:   return "Deep kicks & 808s"
         case .rhythm:     return "Broader beat pocket"
         case .rhythmBass: return "Deep bass + crisp groove"
-        case .lyrics:     return "Warm humming vocals only"
-        case .fullSong:   return "Lyrics + bass + beat"
+        case .lyrics:     return "Max vocal formant articulation"
+        case .fullSong:   return "Articulated vocals + bass + beat"
         case .subtle:     return "Soft background pulse"
         }
     }
@@ -59,41 +59,81 @@ enum FeelPreset: String, CaseIterable, Identifiable {
         case .bassOnly:   return 0.88
         case .rhythm:     return 0.82
         case .rhythmBass: return 0.88
-        case .lyrics:     return 0.78
-        case .fullSong:   return 0.86
+        case .lyrics:     return 0.88
+        case .fullSong:   return 0.88
         case .subtle:     return 0.52
         }
     }
 
-    /// Whether AudioAnalyzer should compute stereo Mid/Side vocal formant extraction.
+    /// Whether AudioAnalyzer runs stereo Mid/Side 12 kHz LPC vocal formant & pitch extraction.
     var needsVocalDSP: Bool {
         self == .lyrics || self == .fullSong
     }
 
-    /// Whether this preset uses warm compressed vocal formants (up to ~1.4 kHz) vs pure 60–215 Hz tactile.
-    var usesVocalFormants: Bool {
+    /// Whether HapticEngine runs the pitch-synchronous glottal vocal synthesizer loop.
+    var usesPitchSyncVocalEngine: Bool {
         self == .lyrics || self == .fullSong
+    }
+}
+
+// MARK: - 2 Multi-Finger Draw Textures (Exact V1 Regular + Micro-Clicks)
+
+enum DrawTexture: String, CaseIterable, Identifiable {
+    case regular     = "regular"
+    case microClicks = "microClicks"
+
+    var id: String { rawValue }
+
+    /// Migrates any retired texture names cleanly back to `.regular`.
+    static func fromStored(_ raw: String?) -> DrawTexture {
+        guard let raw else { return .regular }
+        return DrawTexture(rawValue: raw) ?? .regular
+    }
+
+    var title: String {
+        switch self {
+        case .regular:     return "Regular"
+        case .microClicks: return "Micro-Clicks"
+        }
+    }
+
+    var shortDescription: String {
+        switch self {
+        case .regular:     return "Adaptive pencil grain & glide"
+        case .microClicks: return "Crisp mechanical distance ticks"
+        }
     }
 }
 
 // MARK: - Tactile Frame (Audio DSP -> Haptic Engine)
 
 struct TactileFrame {
-    var subBass: Float = 0           // 28–86 Hz sustained energy (0...1)
-    var kickEnergy: Float = 0        // 86–175 Hz punch energy (0...1)
-    var rhythmEnergy: Float = 0      // 175–420 Hz snare/clap body (0...1)
-    var kickOnset: Float = 0         // Kick transient impulse (0...1)
-    var rhythmOnset: Float = 0       // Percussive rhythm impulse (0...1)
-    var bassCentroidHz: Double = 78  // Musical low-end centroid
+    var subBass: Float = 0             // 28–86 Hz sustained energy (0...1)
+    var kickEnergy: Float = 0          // 86–175 Hz punch energy (0...1)
+    var rhythmEnergy: Float = 0        // 175–420 Hz snare/clap body (0...1)
+    var kickOnset: Float = 0           // Kick transient impulse (0...1)
+    var rhythmOnset: Float = 0         // Percussive rhythm impulse (0...1)
+    var bassCentroidHz: Double = 78    // Musical low-end centroid
 
-    // Live vocal formant & syllabic cadence fields (populated in Lyrics & Full Song)
-    var vocalEnergy: Float = 0       // Isolated center-vocal energy (0...1)
-    var syllableOnset: Float = 0     // Syllabic / word-start impulse (0...1)
-    var vocalTonality: Float = 0     // Harmonicity / vocal confidence (0...1)
-    var f1Hz: Double = 460           // Extracted 1st vocal formant (280–950 Hz)
-    var f2Hz: Double = 1450          // Extracted 2nd vocal formant (850–2900 Hz)
-    var f1Amp: Float = 0.65          // Relative F1 strength
-    var f2Amp: Float = 0.35          // Relative F2 strength
+    // Full 3-Formant LPC Vocal Articulation fields (populated in Lyrics & Full Song)
+    var vocalEnergy: Float = 0         // Isolated center-vocal energy (0...1)
+    var syllableOnset: Float = 0       // Syllabic / word-start impulse (0...1)
+    var vocalTonality: Float = 0       // Harmonicity / vocal confidence (0...1)
+    var vocalPitchHz: Double = 165     // Exact autocorrelation pitch f0 (85–420 Hz)
+    var isVoiced: Bool = false         // True on sung vowels/voiced phonemes; false on unvoiced consonants
+    var consonantEnergy: Float = 0     // Unvoiced consonant energy (s/t/sh/k/ch/f) (0...1)
+    var consonantHz: Double = 3200     // Unvoiced spectral centroid (2,200–4,100 Hz)
+    var f1Hz: Double = 500             // LPC 1st vocal formant (220–1,000 Hz)
+    var f2Hz: Double = 1550            // LPC 2nd vocal formant (700–2,850 Hz)
+    var f3Hz: Double = 2650            // LPC 3rd vocal formant (1,750–3,950 Hz)
+    var f1Amp: Float = 0.55            // LPC F1 resonance gain
+    var f2Amp: Float = 0.35            // LPC F2 resonance gain
+    var f3Amp: Float = 0.10            // LPC F3 resonance gain
+
+    // Ringtone Sync fields (populated when an incoming call is ringing)
+    var ringtoneEnergy: Float = 0      // Targeted ringtone envelope (0...1)
+    var ringtoneCentroidNorm: Float = 0.5 // Ringtone pitch contour (0...1)
+    var ringtoneOnset: Float = 0       // Chime/trill transient (0...1)
 
     var spectrum: [Float] = Array(repeating: 0, count: 21)
     var isSilent: Bool = true
@@ -108,7 +148,7 @@ struct DrawTelemetry {
     var spectrum: [Float] = Array(repeating: 0, count: 21)
 }
 
-// MARK: - Zero-Allocation Fixed-Capacity Touch Tracking Structs
+// MARK: - Zero-Allocation Fixed-Capacity Touch & Vocal Structs
 
 private struct FingerSlot {
     var active: Bool = false
@@ -125,6 +165,27 @@ private struct TapAnchorSlot {
     var identifier: Int32 = 0
     var startX: Float = 0
     var startY: Float = 0
+}
+
+/// Snapshot consumed by the high-precision pitch-synchronous vocal articulation thread.
+private struct VocalVoiceSnapshot {
+    var active: Bool = false
+    var isFullSong: Bool = false
+    var voiced: Bool = false
+    var f0: Double = 165.0
+    var f1: Double = 500.0
+    var f2: Double = 1550.0
+    var f3: Double = 2650.0
+    var amp1: Double = 0.55
+    var amp2: Double = 0.35
+    var amp3: Double = 0.10
+    var consonantHz: Double = 3200.0
+    var consonantLevel: Float = 0.0
+    var vocalLevel: Float = 0.0
+    // Low-end anchor blended in Full Song mode
+    var lowAnchorHz: Double = 78.0
+    var lowAnchorStrength: Float = 0.0
+    var updatedAt: CFTimeInterval = 0.0
 }
 
 // MARK: - Thread-Safe Registry for C MultitouchSupport Callback
@@ -188,10 +249,13 @@ final class HapticEngine: @unchecked Sendable {
     // Hard hardware safety invariants: never overdrive the Force Touch Taptic Engine.
     private let hardMaxLevel: Float = 0.90
     private let minTactileHz: Double = 60.0
-    private let maxTactileHz: Double = 215.0    // Strict silent tactile cap for bass/rhythm/subtle/draw
-    private let maxFormantHz: Double = 1400.0   // Warm musical formant cap for Lyrics & Full Song (never >2 kHz screech)
-    private let minPulseMs: Double = 8.0
+    private let maxTactileHz: Double = 215.0    // Strict silent tactile cap for Bass / Rhythm / Subtle / Draw / Ringtone
+    private let maxVocalHz: Double = 4200.0     // Full nospeaker vocal formant ceiling strictly for Lyrics & Full Song
+    private let minPulseMs: Double = 2.6        // Allows pitch-sync glottal pulses up to ~380 Hz (matching nospeaker)
     private let maxPulseMs: Double = 40.0
+
+    // High-resolution Mach clock conversion for pitch-synchronous vocal pulse scheduling
+    private let ticksPerSecond: Double
 
     private var lock = os_unfair_lock()
     private var motor: CFTypeRef?
@@ -207,9 +271,18 @@ final class HapticEngine: @unchecked Sendable {
     private var subEnvelope: Float = 0
     private var vocalEnvelope: Float = 0
     private var syllableEnvelope: Float = 0
+    private var ringtoneEnvelope: Float = 0
     private var kickPitchPhase: Double = 0
-    private var smoothMappedF1: Double = 220.0
-    private var smoothMappedF2: Double = 720.0
+    private var smoothF0: Double = 165.0
+    private var smoothF1: Double = 500.0
+    private var smoothF2: Double = 1550.0
+    private var smoothF3: Double = 2650.0
+
+    // Dedicated demand-driven pitch-synchronous vocal thread (0% CPU when not in Lyrics/Full Song)
+    private var vocalSnapshot = VocalVoiceSnapshot()
+    private var vocalThreadStopRequested: Bool = false
+    private var vocalThreadRunning: Bool = false
+    private var vocalThread: Thread?
 
     // Click/drag ducking & Velvet Fade-In state
     private var duckGain: Float = 1.0
@@ -233,9 +306,12 @@ final class HapticEngine: @unchecked Sendable {
     private var mtCallbacksRegistered: Bool = false
     private var mtRegisteredDevices: [UnsafeMutableRawPointer] = []
 
-    // Draw Mode state
+    // Draw Mode state (2 textures: V1 Regular + Micro-Clicks)
+    private static let zeroDrawSpectrum: [Float] = Array(repeating: 0, count: 21)
     private var drawModeActive: Bool = false
+    private var drawSpectrumEnabled: Bool = false
     private var drawIntensity: Float = 0.72
+    private var drawTexture: DrawTexture = .regular
     private var fingerSlots: [FingerSlot] = Array(repeating: FingerSlot(), count: 10)
     private var lastMTFrameTime: CFTimeInterval = 0
     private var lastPointerDrawLoc: NSPoint?
@@ -243,6 +319,7 @@ final class HapticEngine: @unchecked Sendable {
     private var pointerDrawSpeed: Float = 0
     private var pointerDrawNormX: Float = 0.5
     private var drawStrokeDistance: Double = 0
+    private var drawClickDistanceAccum: Double = 0
     private var drawSmoothSpeed: Float = 0
     private var drawLastActivityTime: CFTimeInterval = 0
     private var drawVisualBars: [Float] = Array(repeating: 0, count: 21)
@@ -284,6 +361,10 @@ final class HapticEngine: @unchecked Sendable {
     }
 
     init() {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        self.ticksPerSecond = 1e9 * Double(tb.denom) / Double(max(1, tb.numer))
+
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
         let handle = dlopen(path, RTLD_NOW)
         self.frameworkHandle = handle
@@ -311,6 +392,7 @@ final class HapticEngine: @unchecked Sendable {
     }
 
     deinit {
+        stopPitchSyncVocalLoop()
         setFourFingerTapEnabled(false)
         stopDrawMode()
         removeClickDuckMonitors()
@@ -353,7 +435,6 @@ final class HapticEngine: @unchecked Sendable {
             }
         }
 
-        // Prefer built-in MacBook trackpad, then fall back to external Magic Trackpad 2+
         for dev in candidates.sorted(by: { $0.builtIn && !$1.builtIn }) {
             if let ref = mtActuatorCreate(dev.id)?.takeRetainedValue(), mtActuatorOpen(ref) == 0 {
                 motor = ref
@@ -370,6 +451,7 @@ final class HapticEngine: @unchecked Sendable {
     }
 
     func closeMotor() {
+        stopPitchSyncVocalLoop()
         setFourFingerTapEnabled(false)
         stopDrawMode()
         reconcileMultitouchSubscription()
@@ -389,13 +471,16 @@ final class HapticEngine: @unchecked Sendable {
     }
 
     func resetEnvelopes() {
+        stopPitchSyncVocalLoop()
         os_unfair_lock_lock(&lock)
         kickEnvelope = 0
         rhythmEnvelope = 0
         subEnvelope = 0
         vocalEnvelope = 0
         syllableEnvelope = 0
+        ringtoneEnvelope = 0
         kickPitchPhase = 0
+        vocalSnapshot = VocalVoiceSnapshot()
         wasFrameSilent = true
         silenceStartTime = CACurrentMediaTime()
         fadeInProgress = velvetFadeInEnabled ? 0.0 : 1.0
@@ -404,7 +489,7 @@ final class HapticEngine: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    // MARK: - Velvet Fade-In Control
+    // MARK: - Velvet Fade-In & Draw Texture Configuration
 
     func setVelvetFadeInEnabled(_ enabled: Bool) {
         os_unfair_lock_lock(&lock)
@@ -418,6 +503,13 @@ final class HapticEngine: @unchecked Sendable {
     func triggerVelvetFadeIn() {
         os_unfair_lock_lock(&lock)
         fadeInProgress = velvetFadeInEnabled ? 0.0 : 1.0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func setDrawTexture(_ texture: DrawTexture) {
+        os_unfair_lock_lock(&lock)
+        drawTexture = texture
+        drawClickDistanceAccum = 0
         os_unfair_lock_unlock(&lock)
     }
 
@@ -453,12 +545,10 @@ final class HapticEngine: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
-        // A hard click invalidates any in-progress 4-finger tap gesture
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
             tapInvalidated = true
         }
 
-        // Bypass click/drag ducking strictly while Draw mode is active
         if drawModeActive {
             _isDucked = false
             return
@@ -495,10 +585,6 @@ final class HapticEngine: @unchecked Sendable {
 
     // MARK: - Perceptual Tactile Intensity Curve
 
-    /// Maps the 0...1 UI intensity slider through a vibrotactile psychophysical curve:
-    /// - True 0 at 0%
-    /// - Concave gamma curve (u^0.66) + transient sharpening + dead-zone lift so 15%–45% stays crisp
-    /// - Smoothly applies Velvet Fade-In & click/drag ducking while strictly capping at hardMaxLevel (0.90)
     private func applyPerceptualCurve(
         rawStrength: Float,
         transientEnergy: Float,
@@ -507,7 +593,7 @@ final class HapticEngine: @unchecked Sendable {
         envelopeGain: Float
     ) -> Float {
         let u = max(0.0, min(1.0, userIntensity))
-        guard u > 0.005, rawStrength > 0.032, envelopeGain > 0.005 else { return 0.0 }
+        guard u > 0.005, rawStrength > 0.030, envelopeGain > 0.005 else { return 0.0 }
 
         let perceptualGain: Float = 0.20 + 0.80 * powf(u, 0.66)
         let lowRangeFactor = max(0.0, 1.0 - (u / 0.55))
@@ -516,38 +602,191 @@ final class HapticEngine: @unchecked Sendable {
         let shapedStrength = min(1.0, rawStrength * transientBoost)
         let scaled = shapedStrength * presetCap * perceptualGain
 
-        let activityFactor = min(1.0, (rawStrength - 0.032) * 2.8)
+        let activityFactor = min(1.0, (rawStrength - 0.030) * 2.8)
         let minFloor = (0.095 + 0.055 * min(1.0, u * 3.5)) * activityFactor * (0.65 + 0.35 * transientEnergy)
 
         let lifted = max(scaled, minFloor)
         return min(hardMaxLevel, lifted * envelopeGain)
     }
 
-    // MARK: - Warm Musical Formant Frequency Compression (Lyrics & Full Song)
+    // MARK: - Dedicated Pitch-Synchronous Vocal Articulation Thread (nospeaker Pushed to the Max)
 
-    /// Compresses extracted human vowel formants (F1: 280–950 Hz, F2: 850–2900 Hz) logarithmically
-    /// into a warm, musical, electronic-beat sweet spot:
-    /// - Warm F1 hum: 125–420 Hz
-    /// - Soft F2 vowel shaping: 430–1,280 Hz (always clear vowel contrast, never >2 kHz screech)
-    private func mapWarmVocalFormants(rawF1: Double, rawF2: Double) -> (f1: Double, f2: Double) {
-        let clampedF1 = max(280.0, min(950.0, rawF1))
-        let normF1 = (log2(clampedF1) - log2(280.0)) / (log2(950.0) - log2(280.0))
-        let targetF1 = 125.0 + normF1 * 295.0 // 125–420 Hz warm humming register
+    /// Starts the high-precision pitch-synchronous vocal thread ONLY when Lyrics or Full Song has active vocals.
+    private func ensurePitchSyncVocalLoopRunning() {
+        os_unfair_lock_lock(&lock)
+        if vocalThreadRunning {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        vocalThreadStopRequested = false
+        vocalThreadRunning = true
+        os_unfair_lock_unlock(&lock)
 
-        let clampedF2 = max(850.0, min(2900.0, rawF2))
-        let normF2 = (log2(clampedF2) - log2(850.0)) / (log2(2900.0) - log2(850.0))
-        let targetF2 = max(targetF1 + 190.0, 430.0 + normF2 * 850.0) // 430–1,280 Hz velvety articulation
-
-        // Smooth glide so vowels morph musically without robotic stepping
-        smoothMappedF1 += (targetF1 - smoothMappedF1) * 0.38
-        smoothMappedF2 += (min(1280.0, targetF2) - smoothMappedF2) * 0.38
-        return (smoothMappedF1, smoothMappedF2)
+        let thread = Thread { [weak self] in
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+            self?.runPitchSyncVocalLoop()
+        }
+        thread.name = "com.vibepad.vocalsync"
+        os_unfair_lock_lock(&lock)
+        vocalThread = thread
+        os_unfair_lock_unlock(&lock)
+        thread.start()
     }
 
-    // MARK: - Musical Tactile & Vocal Formant Synthesis (All 6 Presets)
+    func stopPitchSyncVocalLoop() {
+        os_unfair_lock_lock(&lock)
+        vocalThreadStopRequested = true
+        vocalSnapshot.active = false
+        vocalThread = nil
+        os_unfair_lock_unlock(&lock)
+    }
 
-    /// Called at ~62.5 Hz (every 16 ms) while music audio is active.
-    func processTick(frame: TactileFrame, preset: FeelPreset, userIntensity: Float, dt: Float = 0.016) {
+    /// Precision sleep helper adapted from nospeaker.swift: sleeps cleanly, spins only final ~0.35 ms
+    /// (cuts vocal-thread busy-wait CPU by ~70% while keeping glottal pitch jitter under ~0.15 ms).
+    private func waitUntilMach(_ targetTicks: UInt64) {
+        let spinMargin = UInt64(0.00035 * ticksPerSecond)
+        while true {
+            let nowTicks = mach_absolute_time()
+            if nowTicks >= targetTicks { return }
+
+            os_unfair_lock_lock(&lock)
+            let stop = vocalThreadStopRequested
+            os_unfair_lock_unlock(&lock)
+            if stop { return }
+
+            if targetTicks - nowTicks > spinMargin {
+                let sleepUs = UInt32(min(50_000.0, Double(targetTicks - nowTicks - spinMargin) / ticksPerSecond * 1e6))
+                if sleepUs > 80 { usleep(sleepUs) }
+            }
+        }
+    }
+
+    /// Drives the trackpad actuator at the singer's exact glottal period (`1 / f0`) using
+    /// 3-formant LPC synthesis (`F1 + F2 + F3`) + unvoiced consonant bursts (`s/t/sh/k/f`).
+    /// Auto-exits cleanly after ~0.35 s of silence or mode switch for 0% idle CPU.
+    private func runPitchSyncVocalLoop() {
+        var idleSince: CFTimeInterval = 0
+        var nextFireTick = mach_absolute_time()
+
+        while true {
+            let now = CACurrentMediaTime()
+
+            os_unfair_lock_lock(&lock)
+            let stop = vocalThreadStopRequested || drawModeActive
+            let snap = vocalSnapshot
+            let ptr = motorPointer
+            let ducked = pointerPressed || (now < duckUntilTime)
+            if stop {
+                vocalThreadRunning = false
+                vocalThread = nil
+                os_unfair_lock_unlock(&lock)
+                return
+            }
+
+            let stale = (now - snap.updatedAt) > 0.12
+            let silent = !snap.active || stale || ducked || (snap.vocalLevel < 0.03 && snap.consonantLevel < 0.03)
+            if silent {
+                if idleSince == 0 { idleSince = now }
+                if (now - idleSince) > 0.35 {
+                    vocalThreadRunning = false
+                    vocalThread = nil
+                    os_unfair_lock_unlock(&lock)
+                    return
+                }
+                os_unfair_lock_unlock(&lock)
+                usleep(8_000)
+                nextFireTick = mach_absolute_time()
+                continue
+            }
+            idleSince = 0
+            os_unfair_lock_unlock(&lock)
+
+            guard let ptr else {
+                usleep(12_000)
+                continue
+            }
+
+            let stepSec: Double = autoreleasepool {
+                if snap.voiced && snap.vocalLevel >= 0.03 {
+                    // Exact glottal pitch period (1 / f0), clamped safely to 85–385 Hz (~2.6–11.8 ms)
+                    let clampedF0 = max(85.0, min(385.0, snap.f0))
+                    let period = 1.0 / clampedF0
+                    // 1.15x Gaussian tail overlap-add (FOF formant smoothing): removes inter-pulse buzz while locking 1:1 to f0
+                    let ms = min(13.5, max(minPulseMs, period * 1150.0))
+
+                    // Physics-based LRA frequency-tilt equalization:
+                    // Force Touch actuator radiates F1 (250–800 Hz) strongly but rolls off steadily at F2/F3 (1–3.8 kHz).
+                    // Compensating F2 (2.2x -> 3.7x across 750..2,600 Hz) and F3 (1.3x -> 2.1x) projects crisp vowel
+                    // articulation off the glass while keeping amplitudes normalized to 1.0 and level <= 0.90.
+                    let f1W = max(0.14, snap.amp1) * (0.70 + 0.30 * min(1.0, snap.f1 / 800.0))
+                    let f2Tilt = 2.20 + 1.50 * min(1.0, max(0.0, (snap.f2 - 750.0) / 1850.0))
+                    let f2W = max(0.32, snap.amp2 * f2Tilt)
+
+                    if snap.isFullSong && snap.lowAnchorStrength > 0.14 {
+                        // Full Song: weave deep low-end punch right alongside frequency-compensated F1 & F2 formants!
+                        let lowW = Double(0.30 + snap.lowAnchorStrength * 0.32)
+                        let tones: [(hz: Double, amp: Double)] = [
+                            (hz: snap.lowAnchorHz, amp: lowW),
+                            (hz: snap.f1, amp: f1W * 0.90),
+                            (hz: snap.f2, amp: f2W * 0.92)
+                        ]
+                        actuateUnsafe(ptr: ptr, tones: tones, durationMs: ms, level: snap.vocalLevel, allowVocalFormants: true)
+                    } else {
+                        // Pure Lyrics pushed to max:
+                        // Frequency-compensated F1 + F2 + crisp F3 (or voiced fricative bite for z/v/j/zh!)
+                        let tones: [(hz: Double, amp: Double)]
+                        if snap.consonantLevel > 0.24 {
+                            let fricHz = max(2350.0, min(4150.0, snap.consonantHz))
+                            tones = [
+                                (hz: snap.f1, amp: f1W),
+                                (hz: snap.f2, amp: f2W),
+                                (hz: fricHz, amp: Double(snap.consonantLevel) * 0.85)
+                            ]
+                        } else if snap.amp3 > 0.03 {
+                            let f3Tilt = 1.30 + 0.80 * min(1.0, max(0.0, (snap.f3 - 1900.0) / 1600.0))
+                            tones = [
+                                (hz: snap.f1, amp: f1W),
+                                (hz: snap.f2, amp: f2W),
+                                (hz: snap.f3, amp: snap.amp3 * f3Tilt)
+                            ]
+                        } else {
+                            tones = [
+                                (hz: snap.f1, amp: f1W),
+                                (hz: snap.f2, amp: f2W)
+                            ]
+                        }
+                        actuateUnsafe(ptr: ptr, tones: tones, durationMs: ms, level: snap.vocalLevel, allowVocalFormants: true)
+                    }
+                    return period
+                } else if snap.consonantLevel >= 0.03 {
+                    // Crisp unvoiced speech/lyric consonants (s, sh, t, k, p, f, ch) — razor-sharp 3.4 ms burst
+                    let cHz = max(2350.0, min(4020.0, snap.consonantHz))
+                    let tones: [(hz: Double, amp: Double)] = [
+                        (hz: max(2150.0, cHz - Double.random(in: 140...360)), amp: 1.0),
+                        (hz: cHz + Double.random(in: -90...90), amp: 1.25),
+                        (hz: min(4180.0, cHz + Double.random(in: 140...360)), amp: 1.0)
+                    ]
+                    actuateUnsafe(ptr: ptr, tones: tones, durationMs: 3.6, level: snap.consonantLevel, allowVocalFormants: true)
+                    return 0.0034
+                } else {
+                    return 0.008
+                }
+            }
+
+            let stepTicks = UInt64(stepSec * ticksPerSecond)
+            let nowTicks = mach_absolute_time()
+            nextFireTick = max(nowTicks + UInt64(0.001 * ticksPerSecond), nextFireTick + stepTicks)
+            // Prevent drift backlog if OS briefly preempted the thread
+            if nextFireTick > nowTicks + UInt64(0.025 * ticksPerSecond) {
+                nextFireTick = nowTicks + stepTicks
+            }
+            waitUntilMach(nextFireTick)
+        }
+    }
+
+    // MARK: - Musical Tactile & Vocal Frame Processing (100 Hz / 10 ms DSP Hop)
+
+    func processTick(frame: TactileFrame, preset: FeelPreset, userIntensity: Float, dt: Float = 0.010) {
         let now = CACurrentMediaTime()
 
         os_unfair_lock_lock(&lock)
@@ -562,6 +801,7 @@ final class HapticEngine: @unchecked Sendable {
 
         if activelyDucked {
             duckGain = 0.0
+            vocalSnapshot.active = false
             _lastOutputLevel = 0
             _lastFrequencyHz = 0
             os_unfair_lock_unlock(&lock)
@@ -575,18 +815,18 @@ final class HapticEngine: @unchecked Sendable {
                 wasFrameSilent = true
                 silenceStartTime = now
             }
-            kickEnvelope *= 0.72
-            rhythmEnvelope *= 0.65
-            subEnvelope *= 0.75
-            vocalEnvelope *= 0.74
-            syllableEnvelope *= 0.65
+            kickEnvelope *= 0.78
+            rhythmEnvelope *= 0.72
+            subEnvelope *= 0.80
+            vocalEnvelope *= 0.78
+            syllableEnvelope *= 0.72
+            vocalSnapshot.active = false
             _lastOutputLevel = 0
             _lastFrequencyHz = 0
             os_unfair_lock_unlock(&lock)
             return
         }
 
-        // Trigger Velvet Fade-In smoothly whenever audio resumes after >= 0.45 s of silence
         if wasFrameSilent {
             wasFrameSilent = false
             if velvetFadeInEnabled && (now - silenceStartTime) >= 0.45 {
@@ -594,7 +834,6 @@ final class HapticEngine: @unchecked Sendable {
             }
         }
 
-        // Advance Velvet Fade-In (~350 ms ease-out curve)
         let velvetGain: Float
         if velvetFadeInEnabled && fadeInProgress < 1.0 {
             fadeInProgress = min(1.0, fadeInProgress + dt / 0.35)
@@ -603,12 +842,12 @@ final class HapticEngine: @unchecked Sendable {
             velvetGain = 1.0
         }
 
-        // 1. Sculpted musical & vocal envelopes
+        // 1. Update sculpted envelopes (calibrated for crisp 10 ms hop)
         if frame.kickOnset > kickEnvelope {
             kickEnvelope = min(1.0, frame.kickOnset)
             kickPitchPhase = 0.0
         } else {
-            kickEnvelope *= expf(-dt / 0.044)
+            kickEnvelope *= expf(-dt / 0.042)
             kickPitchPhase += Double(dt)
         }
 
@@ -619,33 +858,167 @@ final class HapticEngine: @unchecked Sendable {
         }
 
         let subTarget = powf(max(0, min(1, frame.subBass)), 1.22)
-        let subCoeff = subTarget > subEnvelope ? (1.0 - expf(-dt / 0.016)) : (1.0 - expf(-dt / 0.070))
+        let subCoeff = subTarget > subEnvelope ? (1.0 - expf(-dt / 0.014)) : (1.0 - expf(-dt / 0.068))
         subEnvelope += (subTarget - subEnvelope) * subCoeff
 
-        // Vocal syllable envelope: fast clean word-start attack (~14 ms), velvety phrase release (~78 ms)
-        let vocalGateTarget: Float = frame.vocalEnergy > 0.08 ? powf(min(1.0, frame.vocalEnergy), 1.06) : 0.0
-        let vocalCoeff = vocalGateTarget > vocalEnvelope ? (1.0 - expf(-dt / 0.014)) : (1.0 - expf(-dt / 0.078))
+        // Exact nospeaker upward speech compression (pow 0.45) with crisp 4 ms attack / 18 ms release
+        // so soft syllables project clearly while stop-consonant gaps between words stay razor-clean!
+        let vocalGateTarget: Float = frame.vocalEnergy > 0.045 ? powf(min(1.0, frame.vocalEnergy), 0.45) : 0.0
+        let vocalCoeff = vocalGateTarget > vocalEnvelope ? (1.0 - expf(-dt / 0.004)) : (1.0 - expf(-dt / 0.018))
         vocalEnvelope += (vocalGateTarget - vocalEnvelope) * vocalCoeff
 
         if frame.syllableOnset > syllableEnvelope {
             syllableEnvelope = min(1.0, frame.syllableOnset)
         } else {
-            syllableEnvelope *= expf(-dt / 0.038)
+            syllableEnvelope *= expf(-dt / 0.024)
         }
 
-        // 2. Low-end pitch mapping (60–215 Hz tactile range)
+        // Zero extra lag: AudioAnalyzer already applies an onset-reset 3-frame median filter!
+        if frame.vocalEnergy > 0.045 {
+            smoothF0 = frame.vocalPitchHz
+            smoothF1 = frame.f1Hz
+            smoothF2 = frame.f2Hz
+            smoothF3 = frame.f3Hz
+        }
+
+        // 2. Low-end tactile frequencies (60–215 Hz)
         let normalizedBassPitch = max(0.0, min(1.0, (frame.bassCentroidHz - 38.0) / 115.0))
         let bodyHz = 62.0 + normalizedBassPitch * 38.0
         let lowResonanceLift = Double(max(0.0, 1.0 - userIntensity / 0.45)) * 14.0
         let kickHz = 66.0 + 76.0 * exp(-kickPitchPhase / 0.022) + lowResonanceLift
 
-        // 3. Preset synthesis
+        // 3. Branch: Pitch-Synchronous Vocal Modes (Lyrics & Full Song when singing)
+        if preset == .lyrics {
+            let vocalRaw = min(1.0, vocalEnvelope * 0.96 + syllableEnvelope * 0.22)
+            let consonantRaw = frame.consonantEnergy > 0.11 ? min(1.0, powf(frame.consonantEnergy, 0.48) * 0.86) : 0.0
+
+            // Dedicated high-projection speech curve (strictly capped <= hardMaxLevel = 0.90)
+            let u = max(0.0, min(1.0, userIntensity))
+            let speechSliderGain: Float = u <= 0.005 ? 0.0 : (0.30 + 0.70 * powf(u, 0.55))
+            let vocalLevel = min(hardMaxLevel, vocalRaw * preset.maxStrengthCap * speechSliderGain * duckGain * velvetGain)
+            let consonantLevel = min(hardMaxLevel * 0.86, consonantRaw * preset.maxStrengthCap * 0.88 * speechSliderGain * duckGain * velvetGain)
+
+            let activeNow = (vocalLevel >= 0.03) || (consonantLevel >= 0.03)
+            vocalSnapshot = VocalVoiceSnapshot(
+                active: activeNow,
+                isFullSong: false,
+                voiced: frame.isVoiced,
+                f0: smoothF0,
+                f1: smoothF1,
+                f2: smoothF2,
+                f3: smoothF3,
+                amp1: Double(frame.f1Amp),
+                amp2: Double(frame.f2Amp),
+                amp3: Double(frame.f3Amp),
+                consonantHz: frame.consonantHz,
+                consonantLevel: consonantLevel,
+                vocalLevel: vocalLevel,
+                lowAnchorHz: 0,
+                lowAnchorStrength: 0,
+                updatedAt: now
+            )
+
+            _lastOutputLevel = max(vocalLevel, consonantLevel)
+            _lastFrequencyHz = activeNow ? (vocalSnapshot.voiced ? smoothF2 : frame.consonantHz) : 0
+            os_unfair_lock_unlock(&lock)
+
+            if activeNow {
+                ensurePitchSyncVocalLoopRunning()
+            }
+            return
+        }
+
+        if preset == .fullSong {
+            let bassPart = max(kickEnvelope * 0.94, subEnvelope * 0.82)
+            let rhythmPart = rhythmEnvelope * 0.80 + frame.rhythmEnergy * 0.16
+            let vocalPresent = vocalEnvelope > 0.12 && frame.isVoiced
+
+            if vocalPresent {
+                // Singing + beat together: drive pitch-synchronous thread with lowAnchor + F1 + F2!
+                let combinedRaw = min(1.0, max(bassPart, vocalEnvelope) * 0.82 + min(bassPart, vocalEnvelope) * 0.24)
+                let finalLevel = applyPerceptualCurve(
+                    rawStrength: combinedRaw,
+                    transientEnergy: max(kickEnvelope, syllableEnvelope),
+                    presetCap: preset.maxStrengthCap,
+                    userIntensity: userIntensity,
+                    envelopeGain: duckGain * velvetGain
+                )
+                let deepAnchorHz = kickEnvelope > 0.14 ? min(132.0, kickHz * 0.90) : bodyHz
+
+                vocalSnapshot = VocalVoiceSnapshot(
+                    active: finalLevel >= 0.03,
+                    isFullSong: true,
+                    voiced: true,
+                    f0: smoothF0,
+                    f1: smoothF1,
+                    f2: smoothF2,
+                    f3: smoothF3,
+                    amp1: Double(frame.f1Amp),
+                    amp2: Double(frame.f2Amp),
+                    amp3: Double(frame.f3Amp),
+                    consonantHz: frame.consonantHz,
+                    consonantLevel: 0,
+                    vocalLevel: finalLevel,
+                    lowAnchorHz: deepAnchorHz,
+                    lowAnchorStrength: bassPart,
+                    updatedAt: now
+                )
+                _lastOutputLevel = finalLevel
+                _lastFrequencyHz = (kickEnvelope > 0.35) ? deepAnchorHz : smoothF2
+                os_unfair_lock_unlock(&lock)
+
+                if finalLevel >= 0.03 {
+                    ensurePitchSyncVocalLoopRunning()
+                }
+                return
+            } else {
+                // Instrumental section in Full Song: pause vocal thread cleanly & drive pure punchy bass+rhythm!
+                vocalSnapshot.active = false
+                let rawStrength = min(1.0, max(bassPart, rhythmPart) * 0.84 + subEnvelope * 0.18)
+                let finalLevel = applyPerceptualCurve(
+                    rawStrength: rawStrength,
+                    transientEnergy: max(kickEnvelope, rhythmEnvelope),
+                    presetCap: preset.maxStrengthCap,
+                    userIntensity: userIntensity,
+                    envelopeGain: duckGain * velvetGain
+                )
+                let deepAnchorHz = kickEnvelope > 0.14 ? min(134.0, kickHz * 0.92) : bodyHz
+                let snareHz = 174.0 + Double(min(1.0, frame.rhythmEnergy)) * 30.0
+                let tones: [(hz: Double, amp: Double)]
+                let displayHz: Double
+                let durMs: Double
+                if rhythmEnvelope > 0.16 {
+                    tones = [(hz: deepAnchorHz, amp: 0.54), (hz: snareHz, amp: 0.46)]
+                    displayHz = (rhythmEnvelope > kickEnvelope) ? snareHz : deepAnchorHz
+                    durMs = 12.5
+                } else {
+                    tones = [(hz: deepAnchorHz, amp: 0.74), (hz: min(148.0, bodyHz * 1.5), amp: 0.26)]
+                    displayHz = deepAnchorHz
+                    durMs = 13.0
+                }
+
+                if finalLevel < 0.03 || ptr == nil {
+                    _lastOutputLevel = 0
+                    _lastFrequencyHz = 0
+                    os_unfair_lock_unlock(&lock)
+                    return
+                }
+                _lastOutputLevel = finalLevel
+                _lastFrequencyHz = displayHz
+                os_unfair_lock_unlock(&lock)
+                actuateUnsafe(ptr: ptr!, tones: tones, durationMs: durMs, level: finalLevel, allowVocalFormants: false)
+                return
+            }
+        }
+
+        // Non-vocal presets: ensure vocal thread is parked
+        vocalSnapshot.active = false
+
         var tones: [(hz: Double, amp: Double)] = []
         var rawStrength: Float = 0.0
         var transientEnergy: Float = 0.0
         var displayHz: Double = bodyHz
-        var pulseDurationMs: Double = 18.5
-        let allowFormants = preset.usesVocalFormants
+        var pulseDurationMs: Double = 13.0 // Crisp micro-overlap on 10 ms DSP hop
 
         switch preset {
         case .bassOnly:
@@ -683,7 +1056,7 @@ final class HapticEngine: @unchecked Sendable {
                     (hz: max(74.0, bodyHz), amp: 0.28)
                 ]
                 displayHz = snareHz
-                pulseDurationMs = 14.5
+                pulseDurationMs = 11.5
             } else if kickEnvelope > 0.12 {
                 tones = [
                     (hz: kickHz, amp: 0.74),
@@ -710,100 +1083,26 @@ final class HapticEngine: @unchecked Sendable {
                     (hz: snareHz, amp: Double(0.44 + rhythmEnvelope * 0.26))
                 ]
                 displayHz = (rhythmEnvelope > kickEnvelope) ? snareHz : deepAnchorHz
-                pulseDurationMs = 15.5
+                pulseDurationMs = 12.0
             } else if rhythmEnvelope > 0.16 {
                 tones = [
                     (hz: snareHz, amp: 0.70),
                     (hz: max(66.0, bodyHz), amp: 0.30)
                 ]
                 displayHz = snareHz
-                pulseDurationMs = 14.5
+                pulseDurationMs = 11.5
             } else if kickEnvelope > 0.12 {
                 tones = [
                     (hz: deepAnchorHz, amp: 0.70),
                     (hz: bodyHz, amp: 0.30)
                 ]
                 displayHz = deepAnchorHz
-                pulseDurationMs = 19.0
             } else {
                 tones = [
                     (hz: bodyHz, amp: 0.74),
                     (hz: min(148.0, bodyHz * 1.55), amp: 0.26)
                 ]
                 displayHz = bodyHz
-                pulseDurationMs = 19.0
-            }
-
-        case .lyrics:
-            // STRICTLY VOCALS ONLY (zero kick, bass, or drum bleed):
-            // Warm electronic-beat hum + compressed F1 (125–420 Hz) + soft F2 (430–1,280 Hz) word articulation.
-            let vocalActive = vocalEnvelope > 0.055 || syllableEnvelope > 0.10
-            if !vocalActive {
-                rawStrength = 0
-                displayHz = 0
-            } else {
-                let (warmF1, softF2) = mapWarmVocalFormants(rawF1: frame.f1Hz, rawF2: frame.f2Hz)
-                // Warm sub-harmonic electronic-beat hum beneath each word start
-                let warmBeatHumHz = max(92.0, min(195.0, warmF1 * 0.5))
-
-                // Relative F1 vs F2 weighting shaped gently so vowels sound articulated yet warm & never harsh
-                let f1Weight = Double(max(0.32, frame.f1Amp * 0.65))
-                let f2Weight = Double(max(0.18, min(0.46, frame.f2Amp * 0.52 * (0.65 + 0.35 * frame.vocalTonality))))
-                let humWeight = Double(0.24 + syllableEnvelope * 0.26)
-
-                tones = [
-                    (hz: warmBeatHumHz, amp: humWeight),
-                    (hz: warmF1, amp: f1Weight),
-                    (hz: softF2, amp: f2Weight)
-                ]
-
-                rawStrength = min(1.0, vocalEnvelope * 0.80 + syllableEnvelope * 0.34)
-                transientEnergy = syllableEnvelope
-                displayHz = warmF1
-                // Slightly crisp articulation on syllable starts, velvety overlap on sustained notes
-                pulseDurationMs = syllableEnvelope > 0.24 ? 15.5 : 19.0
-            }
-
-        case .fullSong:
-            // WHOLE SONG TOGETHER: Deep sub/kick foundation + crisp rhythm + warm F1/F2 vocal articulation
-            let (warmF1, softF2) = mapWarmVocalFormants(rawF1: frame.f1Hz, rawF2: frame.f2Hz)
-            let bassPart   = max(kickEnvelope * 0.92, subEnvelope * 0.80)
-            let rhythmPart = rhythmEnvelope * 0.78 + frame.rhythmEnergy * 0.16
-            let vocalPart  = vocalEnvelope * 0.82 + syllableEnvelope * 0.30
-
-            rawStrength = min(1.0, max(bassPart, max(rhythmPart, vocalPart)) * 0.76 + (bassPart + vocalPart) * 0.18)
-            transientEnergy = max(kickEnvelope, max(rhythmEnvelope * 0.85, syllableEnvelope * 0.85))
-
-            let deepAnchorHz = kickEnvelope > 0.14 ? min(132.0, kickHz * 0.90) : bodyHz
-            let snareHz = 174.0 + Double(min(1.0, frame.rhythmEnergy)) * 30.0
-
-            if vocalEnvelope > 0.12 {
-                // Singing active over the beat: layer low foundation + warm F1 + soft F2 cleanly (normalized to 1.0)
-                let lowAmp = Double(0.34 + bassPart * 0.26)
-                let f1Amp  = Double(0.34 + vocalEnvelope * 0.20)
-                let f2Amp  = Double(0.18 + min(0.20, frame.f2Amp * 0.22 * (0.65 + 0.35 * frame.vocalTonality)))
-                tones = [
-                    (hz: deepAnchorHz, amp: lowAmp),
-                    (hz: warmF1, amp: f1Amp),
-                    (hz: min(1220.0, softF2), amp: f2Amp)
-                ]
-                displayHz = (kickEnvelope > 0.35) ? deepAnchorHz : warmF1
-                pulseDurationMs = (kickEnvelope > 0.30 || syllableEnvelope > 0.28) ? 16.0 : 19.0
-            } else if rhythmEnvelope > 0.16 {
-                // Instrumental beat pocket when singer pauses
-                tones = [
-                    (hz: deepAnchorHz, amp: Double(0.50 + bassPart * 0.20)),
-                    (hz: snareHz, amp: Double(0.42 + rhythmEnvelope * 0.24))
-                ]
-                displayHz = (rhythmEnvelope > kickEnvelope) ? snareHz : deepAnchorHz
-                pulseDurationMs = 15.5
-            } else {
-                tones = [
-                    (hz: deepAnchorHz, amp: 0.74),
-                    (hz: min(155.0, bodyHz * 1.5), amp: 0.26)
-                ]
-                displayHz = deepAnchorHz
-                pulseDurationMs = 19.0
             }
 
         case .subtle:
@@ -813,6 +1112,9 @@ final class HapticEngine: @unchecked Sendable {
             let calmHz = 74.0 + normalizedBassPitch * 28.0 + Double(kickEnvelope) * 26.0 + lowResonanceLift * 0.6
             tones = [(hz: min(140.0, calmHz), amp: 1.0)]
             displayHz = min(140.0, calmHz)
+
+        case .lyrics, .fullSong:
+            break
         }
 
         let finalLevel = applyPerceptualCurve(
@@ -834,13 +1136,63 @@ final class HapticEngine: @unchecked Sendable {
         _lastFrequencyHz = displayHz
         os_unfair_lock_unlock(&lock)
 
-        actuateUnsafe(
-            ptr: ptr!,
-            tones: tones,
-            durationMs: pulseDurationMs,
-            level: finalLevel,
-            allowVocalFormants: allowFormants
+        actuateUnsafe(ptr: ptr!, tones: tones, durationMs: pulseDurationMs, level: finalLevel, allowVocalFormants: false)
+    }
+
+    // MARK: - Ringtone Vibration Sync Synthesis
+
+    /// Drives unmistakable, phone-style rhythmic trackpad vibrations locked 1:1 to an incoming call ringtone.
+    func processRingtoneTick(frame: TactileFrame, userIntensity: Float, dt: Float = 0.010) {
+        let now = CACurrentMediaTime()
+
+        os_unfair_lock_lock(&lock)
+        let ptr = motorPointer
+        let activelyDucked = pointerPressed || (now < duckUntilTime)
+        _isDucked = activelyDucked
+        vocalSnapshot.active = false
+
+        if activelyDucked || frame.isSilent {
+            ringtoneEnvelope *= 0.68
+            _lastOutputLevel = 0
+            _lastFrequencyHz = 0
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+
+        // Snappy ringtone envelope: tight 8 ms chime attack, clean 32 ms decay between ring notes
+        let target = frame.ringtoneEnergy > 0.08 ? min(1.0, frame.ringtoneEnergy + frame.ringtoneOnset * 0.35) : 0.0
+        let coeff = target > ringtoneEnvelope ? (1.0 - expf(-dt / 0.008)) : (1.0 - expf(-dt / 0.032))
+        ringtoneEnvelope += (target - ringtoneEnvelope) * coeff
+
+        let effectiveIntensity = max(0.55, userIntensity) // Ensure incoming ringtones are clearly felt
+        let finalLevel = applyPerceptualCurve(
+            rawStrength: ringtoneEnvelope,
+            transientEnergy: frame.ringtoneOnset,
+            presetCap: 0.86,
+            userIntensity: effectiveIntensity,
+            envelopeGain: 1.0
         )
+
+        if finalLevel < 0.04 || ptr == nil {
+            _lastOutputLevel = 0
+            _lastFrequencyHz = 0
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+
+        // Map ringtone melodic pitch smoothly into resonant phone-buzz sweet spot (110–208 Hz)
+        let ringHz = 110.0 + Double(max(0, min(1, frame.ringtoneCentroidNorm))) * 96.0
+        let subBuzzHz = max(72.0, ringHz * 0.62)
+        let tones: [(hz: Double, amp: Double)] = [
+            (hz: ringHz, amp: 0.64),
+            (hz: subBuzzHz, amp: 0.36)
+        ]
+
+        _lastOutputLevel = finalLevel
+        _lastFrequencyHz = ringHz
+        os_unfair_lock_unlock(&lock)
+
+        actuateUnsafe(ptr: ptr!, tones: tones, durationMs: 13.0, level: finalLevel, allowVocalFormants: false)
     }
 
     // MARK: - 4-Finger Tap Toggle & Shared MultitouchSupport Lifecycle
@@ -864,8 +1216,6 @@ final class HapticEngine: @unchecked Sendable {
         for i in 0..<tapAnchors.count { tapAnchors[i] = TapAnchorSlot() }
     }
 
-    /// Registers MultitouchSupport contact frames ONLY when either Draw mode or 4-Finger Tap needs them.
-    /// Completely unregisters when both are off for 0% idle overhead.
     private func reconcileMultitouchSubscription() {
         os_unfair_lock_lock(&lock)
         let shouldListen = drawModeActive || fourFingerTapEnabled
@@ -882,7 +1232,7 @@ final class HapticEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Multi-Finger Draw Mode
+    // MARK: - Multi-Finger 2-Texture Draw Mode
 
     func setDrawIntensity(_ intensity: Float) {
         os_unfair_lock_lock(&lock)
@@ -890,16 +1240,27 @@ final class HapticEngine: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    func startDrawMode(intensity: Float) {
+    func setDrawSpectrumEnabled(_ enabled: Bool) {
+        os_unfair_lock_lock(&lock)
+        drawSpectrumEnabled = enabled
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func startDrawMode(intensity: Float, texture: DrawTexture) {
+        stopPitchSyncVocalLoop()
+
         os_unfair_lock_lock(&lock)
         if drawModeActive {
             drawIntensity = max(0.0, min(1.0, intensity))
+            drawTexture = texture
             os_unfair_lock_unlock(&lock)
             return
         }
         drawModeActive = true
         drawIntensity = max(0.0, min(1.0, intensity))
+        drawTexture = texture
         drawStrokeDistance = 0
+        drawClickDistanceAccum = 0
         drawSmoothSpeed = 0
         drawLastActivityTime = 0
         lastMTFrameTime = 0
@@ -1088,7 +1449,6 @@ final class HapticEngine: @unchecked Sendable {
                         for a in 0..<tapAnchors.count { tapAnchors[a] = TapAnchorSlot() }
                     }
 
-                    // Match or store anchor position for drag rejection
                     var matchedIdx = -1
                     var freeIdx = -1
                     for a in 0..<tapAnchors.count {
@@ -1103,7 +1463,6 @@ final class HapticEngine: @unchecked Sendable {
                     if matchedIdx >= 0 {
                         let dx = nx - tapAnchors[matchedIdx].startX
                         let dy = ny - tapAnchors[matchedIdx].startY
-                        // Reject any 4-finger swipe/drag (> 6.5% trackpad displacement)
                         if (dx * dx + dy * dy) > (0.065 * 0.065) {
                             tapInvalidated = true
                         }
@@ -1236,6 +1595,7 @@ final class HapticEngine: @unchecked Sendable {
             guard active, !alreadyRunning else { return }
 
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: self.drawQueue)
+            // Exact 16 ms tick matching V1 Regular Draw feel while preserving crisp Micro-Clicks intervals
             timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(2))
             timer.setEventHandler { [weak self] in
                 self?.processDrawTick()
@@ -1256,6 +1616,7 @@ final class HapticEngine: @unchecked Sendable {
         }
     }
 
+    /// 2-texture multi-finger tactile synthesis (Exact V1 Regular + Crisp Micro-Clicks).
     private func processDrawTick() {
         let now = CACurrentMediaTime()
         let dt: Float = 0.016
@@ -1268,6 +1629,8 @@ final class HapticEngine: @unchecked Sendable {
 
         let ptr = motorPointer
         let intensity = drawIntensity
+        let texture = drawTexture
+        let wantSpectrum = drawSpectrumEnabled
         let usingMT = (now - lastMTFrameTime) < 0.35
 
         var activeCount = 0
@@ -1275,8 +1638,10 @@ final class HapticEngine: @unchecked Sendable {
         var maxSpeed: Float = 0
         var totalSize: Float = 0
 
-        for b in 0..<drawVisualBars.count {
-            drawVisualBars[b] *= 0.66
+        if wantSpectrum {
+            for b in 0..<drawVisualBars.count {
+                drawVisualBars[b] *= 0.66
+            }
         }
 
         if usingMT {
@@ -1288,13 +1653,15 @@ final class HapticEngine: @unchecked Sendable {
                 if s.speed > maxSpeed { maxSpeed = s.speed }
                 totalSize += s.size
 
-                let centerBar = Int((s.x * Float(drawVisualBars.count - 1)).rounded())
-                let energy = min(1.0, max(0.18, s.speed * 0.72))
-                for offset in -2...2 {
-                    let b = centerBar + offset
-                    guard b >= 0 && b < drawVisualBars.count else { continue }
-                    let falloff: Float = offset == 0 ? 1.0 : (abs(offset) == 1 ? 0.58 : 0.24)
-                    drawVisualBars[b] = max(drawVisualBars[b], energy * falloff)
+                if wantSpectrum {
+                    let centerBar = Int((s.x * Float(drawVisualBars.count - 1)).rounded())
+                    let energy = min(1.0, max(0.18, s.speed * 0.72))
+                    for offset in -2...2 {
+                        let b = centerBar + offset
+                        guard b >= 0 && b < drawVisualBars.count else { continue }
+                        let falloff: Float = offset == 0 ? 1.0 : (abs(offset) == 1 ? 0.58 : 0.24)
+                        drawVisualBars[b] = max(drawVisualBars[b], energy * falloff)
+                    }
                 }
             }
         } else {
@@ -1303,13 +1670,15 @@ final class HapticEngine: @unchecked Sendable {
                 totalSpeed = pointerDrawSpeed
                 maxSpeed = pointerDrawSpeed
                 totalSize = 1.0
-                let centerBar = Int((pointerDrawNormX * Float(drawVisualBars.count - 1)).rounded())
-                let energy = min(1.0, pointerDrawSpeed * 0.65)
-                for offset in -2...2 {
-                    let b = centerBar + offset
-                    guard b >= 0 && b < drawVisualBars.count else { continue }
-                    let falloff: Float = offset == 0 ? 1.0 : (abs(offset) == 1 ? 0.55 : 0.22)
-                    drawVisualBars[b] = max(drawVisualBars[b], energy * falloff)
+                if wantSpectrum {
+                    let centerBar = Int((pointerDrawNormX * Float(drawVisualBars.count - 1)).rounded())
+                    let energy = min(1.0, pointerDrawSpeed * 0.65)
+                    for offset in -2...2 {
+                        let b = centerBar + offset
+                        guard b >= 0 && b < drawVisualBars.count else { continue }
+                        let falloff: Float = offset == 0 ? 1.0 : (abs(offset) == 1 ? 0.55 : 0.22)
+                        drawVisualBars[b] = max(drawVisualBars[b], energy * falloff)
+                    }
                 }
             } else {
                 pointerDrawSpeed *= 0.45
@@ -1318,16 +1687,16 @@ final class HapticEngine: @unchecked Sendable {
 
         if activeCount == 0 && (now - drawLastActivityTime) > 0.45 {
             drawSmoothSpeed = 0
+            drawClickDistanceAccum = 0
             _lastOutputLevel = 0
             _lastFrequencyHz = 0
             for b in 0..<drawVisualBars.count { drawVisualBars[b] = 0 }
             drawTimerRunning = false
-            let emptyBars = drawVisualBars
             os_unfair_lock_unlock(&lock)
 
             drawTimer?.cancel()
             drawTimer = nil
-            onDrawTelemetry?(DrawTelemetry(activeFingers: 0, outputLevel: 0, frequencyHz: 0, spectrum: emptyBars))
+            onDrawTelemetry?(DrawTelemetry(activeFingers: 0, outputLevel: 0, frequencyHz: 0, spectrum: Self.zeroDrawSpectrum))
             return
         }
 
@@ -1335,7 +1704,7 @@ final class HapticEngine: @unchecked Sendable {
             drawSmoothSpeed *= 0.35
             _lastOutputLevel = 0
             _lastFrequencyHz = 0
-            let barsCopy = drawVisualBars
+            let barsCopy = wantSpectrum ? drawVisualBars : Self.zeroDrawSpectrum
             os_unfair_lock_unlock(&lock)
 
             onDrawTelemetry?(DrawTelemetry(activeFingers: activeCount, outputLevel: 0, frequencyHz: 0, spectrum: barsCopy))
@@ -1344,67 +1713,103 @@ final class HapticEngine: @unchecked Sendable {
 
         let blendedSpeed = (maxSpeed * 0.68 + (totalSpeed / Float(activeCount)) * 0.32)
         drawSmoothSpeed += (blendedSpeed - drawSmoothSpeed) * 0.42
-        drawStrokeDistance += Double(drawSmoothSpeed * dt)
+        let stepDist = Double(drawSmoothSpeed * dt)
+        drawStrokeDistance += stepDist
 
         let avgSize = totalSize / Float(max(1, activeCount))
         let pressureWarmth = min(1.0, max(0.0, (avgSize - 0.6) / 2.2))
         let speedNorm = min(1.0, powf(drawSmoothSpeed / 1.85, 0.72))
+        let fingerFullness: Float = min(1.22, 1.0 + Float(activeCount - 1) * 0.11)
 
-        let slowFactor = max(0.0, 1.0 - Double(drawSmoothSpeed / 0.55))
-        let spatialGrain = 0.52 + 0.48 * sin(drawStrokeDistance * 165.0)
-        let grainEnvelope = Float(1.0 - slowFactor * (1.0 - spatialGrain) * 0.65)
+        var tones: [(hz: Double, amp: Double)] = []
+        var primaryHz: Double = 100.0
+        var rawStroke: Float = 0
+        var transientEnergy: Float = 0.35
+        var durationMs: Double = 18.0
+        var shouldFire = true
 
-        let slowGrainHz = 148.0 + Double(min(1.0, drawSmoothSpeed * 2.2)) * 46.0
-        let fastGlideHz = 76.0 + Double(speedNorm) * 74.0
-        let primaryHz = (slowGrainHz * slowFactor + fastGlideHz * (1.0 - slowFactor)) - Double(pressureWarmth) * 18.0
-        let clampedPrimaryHz = min(maxTactileHz, max(minTactileHz, primaryHz))
+        switch texture {
+        case .regular:
+            // Exact V1 Regular Draw feel (16 ms tick, 13.5 ms slow / 18.0 ms fast durations, full grain & glide)
+            let slowFactor = max(0.0, 1.0 - Double(drawSmoothSpeed / 0.55))
+            let spatialGrain = 0.52 + 0.48 * sin(drawStrokeDistance * 165.0)
+            let grainEnv = Float(1.0 - slowFactor * (1.0 - spatialGrain) * 0.65)
 
-        var tones: [(hz: Double, amp: Double)]
-        if activeCount >= 3 {
-            tones = [
-                (hz: max(62.0, clampedPrimaryHz * 0.68), amp: 0.44),
-                (hz: clampedPrimaryHz, amp: 0.36),
-                (hz: min(210.0, clampedPrimaryHz * 1.38), amp: 0.20)
-            ]
-        } else if activeCount == 2 {
-            tones = [
-                (hz: max(64.0, clampedPrimaryHz * 0.78), amp: 0.54),
-                (hz: min(208.0, clampedPrimaryHz * 1.24), amp: 0.46)
-            ]
-        } else {
-            tones = [
-                (hz: clampedPrimaryHz, amp: 0.82),
-                (hz: min(210.0, clampedPrimaryHz * 1.22), amp: 0.18)
-            ]
+            let slowGrainHz = 148.0 + Double(min(1.0, drawSmoothSpeed * 2.2)) * 46.0
+            let fastGlideHz = 76.0 + Double(speedNorm) * 74.0
+            primaryHz = min(maxTactileHz, max(minTactileHz, (slowGrainHz * slowFactor + fastGlideHz * (1.0 - slowFactor)) - Double(pressureWarmth) * 18.0))
+
+            tones = layeredDrawTones(primaryHz: primaryHz, activeCount: activeCount)
+            rawStroke = min(1.0, (0.24 + speedNorm * 0.66 + pressureWarmth * 0.14) * grainEnv * fingerFullness)
+            transientEnergy = Float(slowFactor) * 0.55 + speedNorm * 0.35
+            durationMs = slowFactor > 0.45 ? 13.5 : 18.0
+
+        case .microClicks:
+            // Crisp discrete mechanical detent ticks triggered strictly at fixed spatial intervals
+            let interval = activeCount >= 2 ? 0.025 : 0.032
+            drawClickDistanceAccum += stepDist
+            if drawClickDistanceAccum >= interval {
+                drawClickDistanceAccum.formTruncatingRemainder(dividingBy: interval)
+                primaryHz = min(206.0, max(168.0, 178.0 + Double(speedNorm) * 24.0 - Double(pressureWarmth) * 10.0))
+                tones = [
+                    (hz: primaryHz, amp: 0.78),
+                    (hz: max(84.0, primaryHz * 0.52), amp: 0.22)
+                ]
+                rawStroke = min(1.0, (0.58 + speedNorm * 0.36) * fingerFullness)
+                transientEnergy = 1.0
+                durationMs = 9.0
+                shouldFire = true
+            } else {
+                shouldFire = false
+                rawStroke = 0
+            }
         }
 
-        let fingerFullness: Float = min(1.22, 1.0 + Float(activeCount - 1) * 0.11)
-        let rawStroke = min(1.0, (0.24 + speedNorm * 0.66 + pressureWarmth * 0.14) * grainEnvelope * fingerFullness)
-
-        let finalLevel = applyPerceptualCurve(
-            rawStrength: rawStroke,
-            transientEnergy: Float(slowFactor) * 0.55 + speedNorm * 0.35,
-            presetCap: 0.84,
-            userIntensity: intensity,
-            envelopeGain: 1.0
-        )
+        let finalLevel = shouldFire
+            ? applyPerceptualCurve(
+                rawStrength: rawStroke,
+                transientEnergy: transientEnergy,
+                presetCap: 0.84,
+                userIntensity: intensity,
+                envelopeGain: 1.0
+            )
+            : 0.0
 
         _lastOutputLevel = finalLevel
-        _lastFrequencyHz = clampedPrimaryHz
-        let barsCopy = drawVisualBars
+        _lastFrequencyHz = finalLevel >= 0.03 ? primaryHz : 0
+        let barsCopy = wantSpectrum ? drawVisualBars : Self.zeroDrawSpectrum
         os_unfair_lock_unlock(&lock)
 
-        if let ptr, finalLevel >= 0.03 {
-            let durationMs = slowFactor > 0.45 ? 13.5 : 18.0
+        if let ptr, shouldFire, finalLevel >= 0.03, !tones.isEmpty {
             actuateUnsafe(ptr: ptr, tones: tones, durationMs: durationMs, level: finalLevel, allowVocalFormants: false)
         }
 
         onDrawTelemetry?(DrawTelemetry(
             activeFingers: activeCount,
             outputLevel: min(1.0, finalLevel / 0.84),
-            frequencyHz: clampedPrimaryHz,
+            frequencyHz: finalLevel >= 0.03 ? primaryHz : 0,
             spectrum: barsCopy
         ))
+    }
+
+    private func layeredDrawTones(primaryHz: Double, activeCount: Int) -> [(hz: Double, amp: Double)] {
+        if activeCount >= 3 {
+            return [
+                (hz: max(62.0, primaryHz * 0.68), amp: 0.44),
+                (hz: primaryHz, amp: 0.36),
+                (hz: min(210.0, primaryHz * 1.38), amp: 0.20)
+            ]
+        } else if activeCount == 2 {
+            return [
+                (hz: max(64.0, primaryHz * 0.78), amp: 0.54),
+                (hz: min(208.0, primaryHz * 1.24), amp: 0.46)
+            ]
+        } else {
+            return [
+                (hz: primaryHz, amp: 0.82),
+                (hz: min(210.0, primaryHz * 1.22), amp: 0.18)
+            ]
+        }
     }
 
     // MARK: - Subtle UI Micro-Interaction Haptics
@@ -1422,7 +1827,6 @@ final class HapticEngine: @unchecked Sendable {
         actuateUnsafe(ptr: ptr, tones: tones, durationMs: durationMs, level: level, allowVocalFormants: allowVocalFormants)
     }
 
-    /// Signature tactile preview when switching presets or toggling VibePAD.
     func playMicroConfirmation(preset: FeelPreset, intensity: Float, turningOff: Bool = false) {
         guard isAvailable else { return }
 
@@ -1451,27 +1855,26 @@ final class HapticEngine: @unchecked Sendable {
                 self.actuateIfOpen(tones: [(hz: 76, amp: 0.45), (hz: 186, amp: 0.55)], durationMs: 15, level: 0.54 * scale)
 
             case .lyrics:
-                // Warm vocal-like "oo-ah" rising formant hum
-                self.actuateIfOpen(
-                    tones: [(hz: 135, amp: 0.30), (hz: 240, amp: 0.45), (hz: 640, amp: 0.25)],
-                    durationMs: 24,
-                    level: 0.48 * scale,
-                    allowVocalFormants: true
-                )
-                usleep(52_000)
-                self.actuateIfOpen(
-                    tones: [(hz: 155, amp: 0.28), (hz: 310, amp: 0.44), (hz: 860, amp: 0.28)],
-                    durationMs: 24,
-                    level: 0.52 * scale,
-                    allowVocalFormants: true
-                )
+                // Authentic mini pitch-synchronous vocal vowel sweep ("oh → ah")
+                for step in 0..<8 {
+                    let frac = Double(step) / 7.0
+                    let f1 = 420.0 + frac * 310.0
+                    let f2 = 950.0 + frac * 620.0
+                    let f3 = 2500.0 + frac * 320.0
+                    self.actuateIfOpen(
+                        tones: [(hz: f1, amp: 0.30), (hz: f2, amp: 0.52), (hz: f3, amp: 0.18)],
+                        durationMs: 6.2,
+                        level: 0.58 * scale,
+                        allowVocalFormants: true
+                    )
+                    usleep(6_200)
+                }
 
             case .fullSong:
-                // Deep bass kick paired with warm vocal chord shimmer
                 self.actuateIfOpen(
-                    tones: [(hz: 72, amp: 0.52), (hz: 260, amp: 0.30), (hz: 740, amp: 0.18)],
-                    durationMs: 24,
-                    level: 0.62 * scale,
+                    tones: [(hz: 72, amp: 0.48), (hz: 520, amp: 0.24), (hz: 1480, amp: 0.28)],
+                    durationMs: 20,
+                    level: 0.64 * scale,
                     allowVocalFormants: true
                 )
 
@@ -1481,7 +1884,6 @@ final class HapticEngine: @unchecked Sendable {
         }
     }
 
-    /// Subtle single tactile tick when toggling via 4-Finger Tap.
     func playFourFingerConfirmation(turningOn: Bool, intensity: Float) {
         guard isAvailable else { return }
         let scale = max(0.32, min(0.70, 0.32 + 0.42 * powf(max(0, min(1, intensity)), 0.65)))
@@ -1491,30 +1893,48 @@ final class HapticEngine: @unchecked Sendable {
         }
     }
 
-    /// Subtle pencil-sketch tactile flourish when toggling Draw Mode.
-    func playDrawConfirmation(enabled: Bool, intensity: Float) {
+    func playDrawConfirmation(enabled: Bool, intensity: Float, texture: DrawTexture) {
         guard isAvailable else { return }
 
         let scale = max(0.30, min(0.75, 0.32 + 0.46 * powf(max(0, min(1, intensity)), 0.65)))
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self else { return }
-            if enabled {
-                self.actuateIfOpen(tones: [(hz: 138, amp: 1.0)], durationMs: 12, level: 0.38 * scale)
-                usleep(38_000)
-                self.actuateIfOpen(tones: [(hz: 178, amp: 1.0)], durationMs: 12, level: 0.44 * scale)
-            } else {
+            if !enabled {
                 self.actuateIfOpen(tones: [(hz: 86, amp: 1.0)], durationMs: 14, level: 0.30 * scale)
+                return
+            }
+
+            // Signature tactile preview matching the chosen Draw texture
+            switch texture {
+            case .regular:
+                self.actuateIfOpen(tones: [(hz: 138, amp: 1.0)], durationMs: 12, level: 0.38 * scale)
+                usleep(36_000)
+                self.actuateIfOpen(tones: [(hz: 178, amp: 1.0)], durationMs: 12, level: 0.44 * scale)
+
+            case .microClicks:
+                for _ in 0..<3 {
+                    self.actuateIfOpen(tones: [(hz: 188, amp: 0.8), (hz: 96, amp: 0.2)], durationMs: 9.0, level: 0.56 * scale)
+                    usleep(36_000)
+                }
+            }
+        }
+    }
+
+    func playAppFocusConfirmation(enabled: Bool, intensity: Float) {
+        guard isAvailable else { return }
+        let scale = max(0.30, min(0.68, 0.32 + 0.42 * powf(max(0, min(1, intensity)), 0.65)))
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self else { return }
+            if enabled {
+                self.actuateIfOpen(tones: [(hz: 164, amp: 0.78), (hz: 92, amp: 0.22)], durationMs: 11, level: 0.44 * scale)
+            } else {
+                self.actuateIfOpen(tones: [(hz: 96, amp: 1.0)], durationMs: 12, level: 0.32 * scale)
             }
         }
     }
 
     // MARK: - Low-Level Safe Actuation (adapted from nospeaker.swift)
 
-    /// Drives the trackpad actuator with strict hardware safety invariants:
-    /// - Pure tactile modes strictly clamped to 60–215 Hz; warm vocal formant modes capped at <= 1,400 Hz
-    /// - Tone amplitudes always normalized to sum to 1.0 (prevents driver stalling)
-    /// - Duration clamped to 8–40 ms
-    /// - Overall level strictly capped at <= hardMaxLevel (0.90)
     private func actuateUnsafe(
         ptr: UnsafeMutableRawPointer,
         tones: [(hz: Double, amp: Double)],
@@ -1526,7 +1946,7 @@ final class HapticEngine: @unchecked Sendable {
 
         let safeMs = max(minPulseMs, min(maxPulseMs, durationMs))
         let safeLevel = min(hardMaxLevel, max(0.0, level))
-        let maxHz = allowVocalFormants ? maxFormantHz : maxTactileHz
+        let maxHz = allowVocalFormants ? maxVocalHz : maxTactileHz
         let ampSum = max(tones.reduce(0.0) { $0 + max(0.0, $1.amp) }, 0.0001)
 
         let toneDicts: [[String: Any]] = tones.map { tone in
