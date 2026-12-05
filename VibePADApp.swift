@@ -663,8 +663,8 @@ final class MacHapticsMonitor: @unchecked Sendable {
             return
         }
         let delta = newVol - lastVolume
-        guard abs(delta) >= 0.012 else { return }
         lastVolume = newVol
+        guard abs(delta) >= 0.012 else { return }
         guard (now - lastVolumeFire) >= 0.040 else { return }
         lastVolumeFire = now
         emit(.volumeStep(up: delta > 0, level: newVol))
@@ -695,9 +695,12 @@ final class MacHapticsMonitor: @unchecked Sendable {
                 self.lastBrightness = newB
                 return
             }
+            // Always track raw brightness per callback so smooth macOS Auto-Brightness ramps
+            // (tiny ~0.001–0.004 ambient-light steps when moving/tilting the MacBook) NEVER accumulate
+            // into phantom clicks, while real keyboard Brightness Up/Down steps (>= 0.015) click cleanly!
             let delta = newB - self.lastBrightness
-            guard abs(delta) >= 0.014 else { return }
             self.lastBrightness = newB
+            guard abs(delta) >= 0.014 else { return }
             guard (now - self.lastBrightnessFire) >= 0.045 else { return }
             self.lastBrightnessFire = now
             self.emit(.brightnessStep(up: delta > 0, level: newB))
