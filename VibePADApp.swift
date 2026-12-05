@@ -1,27 +1,31 @@
 // VibePADApp.swift
-// VibePAD V2 — "acoustics you can feel"
+// VibePAD V3 — "acoustics you can feel"
 // Native macOS Menu Bar Background App (Pure Swift, Zero Third-Party Dependencies)
 //
 // Features:
 // - Organic animated peace-sign template menu bar icon (0 idle timers/redraws)
 // - 3 live themes (Black & White, Clear neutral frosted glass, Accent Matching) via @AppStorage
-// - 6 feel presets (Bass Only, Rhythm, Rhythm + Bass, Lyrics [max 3-formant LPC], Full Song, Subtle)
-// - Multi-finger Draw mode with 2-texture Apple-style bubble dropdown (V1 Regular, Micro-Clicks)
-// - Event-driven App Focus mode with dropdown (Playing Now, Apple Music, Spotify, YouTube)
-// - Intrinsic Ringtone Vibration Sync, Call Auto-Off, Low Power Auto-Off, Headphones-Only (zero polling)
-// - Velvet Fade-In, 4-Finger Tap gesture toggle, ⌥⇧V global hotkey, Launch at Login, V2 version stamp
+// - 6 feel presets (Bass Only, Rhythm + Bass, Cinema [IMAX LFE + dialog gate], Lyrics [Velvet Voice], Full Song, Subtle)
+// - Multi-finger silent Draw mode with 4-texture Apple-style dropdown (Regular, Micro-Clicks, Strings, Elastic)
+// - Event-driven App Focus with dropdown (Playing Now, Apple Music, Spotify, YouTube) + Smart Per-App Preset Memory
+// - Mac Haptics toggle (zero-permission Space swipes + Volume/Brightness key micro-ticks)
+// - Built-in Velvet Fade-In & Ringtone Sync, Call/Low-Power/Headphones Auto-Off (zero polling)
+// - 4-Finger Tap gesture toggle, ⌥⇧V global hotkey, Launch at Login, V3 version stamp
 
 import AppKit
+import AudioToolbox
 import Carbon.HIToolbox
 import Combine
 import CoreAudio
+import CoreGraphics
+import Darwin
 import QuartzCore
 import ServiceManagement
 import SwiftUI
 
 // MARK: - App Version Constant
 
-private let kVibePADVersionTag = "V2"
+private let kVibePADVersionTag = "V3"
 
 // MARK: - App Theme & Dynamic Palette
 
@@ -302,6 +306,412 @@ private final class GlobalHotKey: @unchecked Sendable {
     }
 }
 
+// MARK: - Event-Driven Mac System Micro-Haptics Monitor (Zero Polling, Zero Extra Permissions)
+
+private final class BrightnessCallbackRegistry: @unchecked Sendable {
+    static let shared = BrightnessCallbackRegistry()
+    private var lock = os_unfair_lock()
+    private weak var monitor: MacHapticsMonitor?
+
+    func register(_ monitor: MacHapticsMonitor) {
+        os_unfair_lock_lock(&lock)
+        self.monitor = monitor
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func unregister(_ monitor: MacHapticsMonitor) {
+        os_unfair_lock_lock(&lock)
+        if self.monitor === monitor { self.monitor = nil }
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func notifyChange() {
+        os_unfair_lock_lock(&lock)
+        let target = monitor
+        os_unfair_lock_unlock(&lock)
+        target?.handleBrightnessNotificationFromC()
+    }
+}
+
+/// Native event-driven macOS system haptic monitor requiring ZERO Accessibility / Input Monitoring
+/// permissions and ZERO background polling:
+/// • Volume & Mute: CoreAudio property listeners on the default output device (tracks AirPods/Speakers live)
+/// • Brightness: DisplayServices native brightness notification bridge (filters Auto-Brightness micro-drifts)
+/// • Desktop Spaces & App Switching: NSWorkspace notifications
+final class MacHapticsMonitor: @unchecked Sendable {
+    var onMacHaptic: (@Sendable (MacHapticKind) -> Void)?
+
+    private typealias DSGetBrightness = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias DSCallback      = @convention(c) (UnsafeMutableRawPointer?, CFDictionary?) -> Void
+    private typealias DSRegister      = @convention(c) (CGDirectDisplayID, UnsafeMutableRawPointer?, DSCallback) -> Int32
+    private typealias DSUnregister    = @convention(c) (CGDirectDisplayID, UnsafeMutableRawPointer?) -> Int32
+
+    private static let brightnessCallback: DSCallback = { _, _ in
+        BrightnessCallbackRegistry.shared.notifyChange()
+    }
+
+    private let queue = DispatchQueue(label: "com.vibepad.machaptics", qos: .userInteractive)
+    private var isMonitoring: Bool = false
+    private var startedAt: CFTimeInterval = 0
+
+    // CoreAudio Volume & Mute state (touched only on `queue`)
+    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    private var watchedOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var volumeListener: AudioObjectPropertyListenerBlock?
+    private var volumeFallbackListener: AudioObjectPropertyListenerBlock?
+    private var muteListener: AudioObjectPropertyListenerBlock?
+    private var lastVolume: Float = -1
+    private var lastMuted: Bool?
+    private var lastVolumeFire: CFTimeInterval = 0
+
+    // DisplayServices Brightness state (touched only on `queue`)
+    private var dsHandle: UnsafeMutableRawPointer?
+    private var dsGetBrightness: DSGetBrightness?
+    private var dsRegister: DSRegister?
+    private var dsUnregister: DSUnregister?
+    private var watchedDisplayID: CGDirectDisplayID = 0
+    private var brightnessRegistered: Bool = false
+    private var lastBrightness: Float = -1
+    private var lastBrightnessFire: CFTimeInterval = 0
+
+    // NSWorkspace Space & App Switch observers (touched only on main queue)
+    private var spaceObserver: NSObjectProtocol?
+    private var appObserver: NSObjectProtocol?
+    private var lastSpaceFire: CFTimeInterval = 0
+    private var lastAppFire: CFTimeInterval = 0
+    private let ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
+
+    init() {
+        if let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW) {
+            self.dsHandle = h
+            if let p = dlsym(h, "DisplayServicesGetBrightness") {
+                self.dsGetBrightness = unsafeBitCast(p, to: DSGetBrightness.self)
+            }
+            if let p = dlsym(h, "DisplayServicesRegisterForBrightnessChangeNotifications") {
+                self.dsRegister = unsafeBitCast(p, to: DSRegister.self)
+            }
+            if let p = dlsym(h, "DisplayServicesUnregisterForBrightnessChangeNotifications") {
+                self.dsUnregister = unsafeBitCast(p, to: DSUnregister.self)
+            }
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            self?.startHardwareListeners()
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.startWorkspaceObservers()
+        }
+    }
+
+    func stop() {
+        queue.sync { [weak self] in
+            self?.stopHardwareListeners()
+        }
+        stopWorkspaceObservers()
+    }
+
+    // MARK: - NSWorkspace Observers (Space Swipes & App Switches)
+
+    private func startWorkspaceObservers() {
+        guard spaceObserver == nil else { return }
+
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let now = CACurrentMediaTime()
+            guard (now - self.lastSpaceFire) >= 0.16 else { return }
+            self.lastSpaceFire = now
+            self.emit(.spaceSwipe)
+        }
+
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.processIdentifier == self.ownPID {
+                return
+            }
+            let now = CACurrentMediaTime()
+            guard (now - self.lastAppFire) >= 0.16 else { return }
+            self.lastAppFire = now
+            self.emit(.appSwitch)
+        }
+    }
+
+    private func stopWorkspaceObservers() {
+        if let obs = spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            spaceObserver = nil
+        }
+        if let obs = appObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appObserver = nil
+        }
+    }
+
+    // MARK: - CoreAudio Volume / Mute & DisplayServices Brightness (Zero Permissions)
+
+    private func startHardwareListeners() {
+        guard !isMonitoring else { return }
+        isMonitoring = true
+        startedAt = CACurrentMediaTime()
+
+        // 1. CoreAudio Default Output Device watcher (rebinds Volume/Mute cleanly on AirPods/Speaker switches)
+        var defAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.rebindDefaultOutputDevice()
+        }
+        defaultOutputListener = defBlock
+        _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, queue, defBlock)
+        rebindDefaultOutputDevice()
+
+        // 2. DisplayServices Brightness change notifications
+        if let dsGet = dsGetBrightness, let dsReg = dsRegister {
+            let mainID = CGMainDisplayID()
+            var b: Float = -1
+            if dsGet(mainID, &b) == 0 {
+                lastBrightness = b
+            }
+            watchedDisplayID = mainID
+            BrightnessCallbackRegistry.shared.register(self)
+            if dsReg(mainID, nil, Self.brightnessCallback) == 0 {
+                brightnessRegistered = true
+            }
+        }
+    }
+
+    private func stopHardwareListeners() {
+        guard isMonitoring else { return }
+        isMonitoring = false
+
+        detachOutputVolumeListeners()
+        if let defBlock = defaultOutputListener {
+            var defAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, queue, defBlock)
+            defaultOutputListener = nil
+        }
+
+        if brightnessRegistered, let dsUnreg = dsUnregister {
+            _ = dsUnreg(watchedDisplayID, nil)
+            brightnessRegistered = false
+        }
+        BrightnessCallbackRegistry.shared.unregister(self)
+        lastVolume = -1
+        lastMuted = nil
+        lastBrightness = -1
+    }
+
+    private func rebindDefaultOutputDevice() {
+        guard isMonitoring else { return }
+        detachOutputVolumeListeners()
+
+        var devID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID) == noErr,
+              devID != kAudioObjectUnknown else { return }
+
+        watchedOutputDeviceID = devID
+        lastVolume = readVolume(devID)
+        lastMuted = readMute(devID)
+
+        // Primary: Virtual Main Volume (works on Built-in Speakers, Headphones, AirPods, Bluetooth)
+        var virtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &virtAddr) {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleVolumeChanged()
+            }
+            volumeListener = block
+            _ = AudioObjectAddPropertyListenerBlock(devID, &virtAddr, queue, block)
+        } else {
+            // Fallback: Channel 1 scalar volume for certain USB DACs
+            var scalarAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyVolumeScalar,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: 1
+            )
+            if AudioObjectHasProperty(devID, &scalarAddr) {
+                let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.handleVolumeChanged()
+                }
+                volumeFallbackListener = block
+                _ = AudioObjectAddPropertyListenerBlock(devID, &scalarAddr, queue, block)
+            }
+        }
+
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &muteAddr) {
+            let mBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.handleMuteChanged()
+            }
+            muteListener = mBlock
+            _ = AudioObjectAddPropertyListenerBlock(devID, &muteAddr, queue, mBlock)
+        }
+    }
+
+    private func detachOutputVolumeListeners() {
+        let devID = watchedOutputDeviceID
+        if devID != kAudioObjectUnknown {
+            if let b = volumeListener {
+                var a = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(devID, &a, queue, b)
+            }
+            if let b = volumeFallbackListener {
+                var a = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: 1
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(devID, &a, queue, b)
+            }
+            if let b = muteListener {
+                var a = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = AudioObjectRemovePropertyListenerBlock(devID, &a, queue, b)
+            }
+        }
+        volumeListener = nil
+        volumeFallbackListener = nil
+        muteListener = nil
+        watchedOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private func readVolume(_ devID: AudioDeviceID) -> Float {
+        var vol: Float32 = -1
+        var size = UInt32(MemoryLayout<Float32>.size)
+        var virtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &virtAddr),
+           AudioObjectGetPropertyData(devID, &virtAddr, 0, nil, &size, &vol) == noErr {
+            return vol
+        }
+        var scalarAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: 1
+        )
+        if AudioObjectHasProperty(devID, &scalarAddr),
+           AudioObjectGetPropertyData(devID, &scalarAddr, 0, nil, &size, &vol) == noErr {
+            return vol
+        }
+        return -1
+    }
+
+    private func readMute(_ devID: AudioDeviceID) -> Bool? {
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(devID, &muteAddr),
+              AudioObjectGetPropertyData(devID, &muteAddr, 0, nil, &size, &muted) == noErr else { return nil }
+        return muted != 0
+    }
+
+    private func handleVolumeChanged() {
+        guard isMonitoring, watchedOutputDeviceID != kAudioObjectUnknown else { return }
+        let now = CACurrentMediaTime()
+        let newVol = readVolume(watchedOutputDeviceID)
+        guard newVol >= 0 else { return }
+
+        if lastVolume < 0 || (now - startedAt) < 0.20 {
+            lastVolume = newVol
+            return
+        }
+        let delta = newVol - lastVolume
+        guard abs(delta) >= 0.012 else { return }
+        lastVolume = newVol
+        guard (now - lastVolumeFire) >= 0.040 else { return }
+        lastVolumeFire = now
+        emit(.volumeStep(up: delta > 0, level: newVol))
+    }
+
+    private func handleMuteChanged() {
+        guard isMonitoring, watchedOutputDeviceID != kAudioObjectUnknown else { return }
+        let now = CACurrentMediaTime()
+        guard let isMuted = readMute(watchedOutputDeviceID) else { return }
+        if lastMuted == nil || (now - startedAt) < 0.20 {
+            lastMuted = isMuted
+            return
+        }
+        guard isMuted != lastMuted else { return }
+        lastMuted = isMuted
+        emit(.muteToggle(muted: isMuted))
+    }
+
+    fileprivate func handleBrightnessNotificationFromC() {
+        queue.async { [weak self] in
+            guard let self, self.isMonitoring, let dsGet = self.dsGetBrightness else { return }
+            let now = CACurrentMediaTime()
+            var newB: Float = -1
+            guard dsGet(self.watchedDisplayID, &newB) == 0, newB >= 0 else { return }
+
+            // Ignore initial registration callbacks and tiny macOS Auto-Brightness micro-drifts (< 0.014)
+            if self.lastBrightness < 0 || (now - self.startedAt) < 0.25 {
+                self.lastBrightness = newB
+                return
+            }
+            let delta = newB - self.lastBrightness
+            guard abs(delta) >= 0.014 else { return }
+            self.lastBrightness = newB
+            guard (now - self.lastBrightnessFire) >= 0.045 else { return }
+            self.lastBrightnessFire = now
+            self.emit(.brightnessStep(up: delta > 0, level: newB))
+        }
+    }
+
+    private func emit(_ kind: MacHapticKind) {
+        let cb = onMacHaptic
+        DispatchQueue.main.async {
+            cb?(kind)
+        }
+    }
+}
+
 // MARK: - Shared App Controller & Unified State Machine
 
 @MainActor
@@ -355,7 +765,9 @@ final class VibeController: ObservableObject {
         didSet {
             guard appFocusEnabled != oldValue else { return }
             UserDefaults.standard.set(appFocusEnabled, forKey: "vibepad.appFocusEnabled")
-            if !appFocusEnabled {
+            if appFocusEnabled {
+                recallPerAppPreset(for: appFocusTarget, activeLabel: appFocusSnapshot.activeAppLabel)
+            } else {
                 appFocusSnapshot = .empty
             }
             reconcileEngineState()
@@ -367,6 +779,7 @@ final class VibeController: ObservableObject {
             guard appFocusTarget != oldValue else { return }
             UserDefaults.standard.set(appFocusTarget.rawValue, forKey: "vibepad.appFocusTarget")
             if appFocusEnabled {
+                recallPerAppPreset(for: appFocusTarget, activeLabel: nil)
                 appFocusMonitor.setTarget(appFocusTarget)
             }
         }
@@ -390,11 +803,11 @@ final class VibeController: ObservableObject {
         }
     }
 
-    @Published var velvetFadeIn: Bool {
+    @Published var macHapticsEnabled: Bool {
         didSet {
-            guard velvetFadeIn != oldValue else { return }
-            UserDefaults.standard.set(velvetFadeIn, forKey: "vibepad.velvetFadeIn")
-            hapticEngine.setVelvetFadeInEnabled(velvetFadeIn)
+            guard macHapticsEnabled != oldValue else { return }
+            UserDefaults.standard.set(macHapticsEnabled, forKey: "vibepad.macHaptics")
+            syncMacHapticsMonitor()
         }
     }
 
@@ -449,6 +862,7 @@ final class VibeController: ObservableObject {
     private let outputRouteMonitor = OutputRouteMonitor()
     private let ringtoneMonitor = RingtoneMonitor()
     private let appFocusMonitor = AppFocusMonitor()
+    private let macHapticsMonitor = MacHapticsMonitor()
 
     private var powerObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
@@ -511,7 +925,7 @@ final class VibeController: ObservableObject {
         let savedAppFocusTgt  = AppFocusTarget.fromStored(defaults.string(forKey: "vibepad.appFocusTarget"))
         let savedRingtone     = true // Intrinsic background ringtone sync (no menu clutter)
         let savedHeadphones   = defaults.object(forKey: "vibepad.headphonesOnly") as? Bool ?? false
-        let savedVelvet       = defaults.object(forKey: "vibepad.velvetFadeIn") as? Bool ?? true
+        let savedMacHaptics   = defaults.object(forKey: "vibepad.macHaptics") as? Bool ?? false
         let savedFourFinger   = defaults.object(forKey: "vibepad.fourFingerTap") as? Bool ?? false
         let savedCallPause    = defaults.object(forKey: "vibepad.pauseOnCall") as? Bool ?? true
         let savedPowerPause   = defaults.object(forKey: "vibepad.pauseInLowPowerMode") as? Bool ?? true
@@ -524,14 +938,14 @@ final class VibeController: ObservableObject {
         self.appFocusTarget = savedAppFocusTgt
         self.ringtoneSyncEnabled = savedRingtone
         self.headphonesOnly = savedHeadphones
-        self.velvetFadeIn = savedVelvet
+        self.macHapticsEnabled = savedMacHaptics
         self.fourFingerTapEnabled = savedFourFinger
         self.pauseOnCall = savedCallPause
         self.pauseInLowPowerMode = savedPowerPause
         self.hardwareWarning = hapticEngine.statusMessage
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
-        hapticEngine.setVelvetFadeInEnabled(savedVelvet)
+        hapticEngine.setVelvetFadeInEnabled(true) // Built-in smooth Velvet Fade-In
         hapticEngine.setDrawTexture(savedTexture)
         syncAnalyzerConfig()
         wirePipeline()
@@ -539,6 +953,7 @@ final class VibeController: ObservableObject {
         syncCallMonitor()
         syncOutputRouteMonitor()
         syncRingtoneMonitor()
+        syncMacHapticsMonitor()
         hapticEngine.setFourFingerTapEnabled(savedFourFinger)
         reconcileEngineState()
     }
@@ -565,6 +980,7 @@ final class VibeController: ObservableObject {
         sleepObserver = nil
         wakeObserver = nil
 
+        macHapticsMonitor.stop()
         appFocusMonitor.stop()
         ringtoneMonitor.stop()
         callMonitor.stop()
@@ -630,10 +1046,57 @@ final class VibeController: ObservableObject {
         }
     }
 
+    func triggerMacHapticsPreview() {
+        guard !isPausedForCall && !isPausedForLowPower && !isRingtoneSyncActive else { return }
+        hapticEngine.playMacHaptic(.spaceSwipe, intensity: Float(intensity))
+    }
+
     func selectPreset(_ newPreset: FeelPreset) {
         preset = newPreset
+        if appFocusEnabled {
+            savePerAppPreset(newPreset, for: appFocusTarget, activeLabel: appFocusSnapshot.activeAppLabel)
+        }
         if !isDrawMode && !isPausedByAutomation && !isRingtoneSyncActive {
             hapticEngine.playMicroConfirmation(preset: newPreset, intensity: Float(intensity))
+        }
+    }
+
+    // MARK: - Smart Per-App Preset Memory (Zero Extra UI)
+
+    static func focusPresetKey(for target: AppFocusTarget, activeLabel: String?) -> String {
+        switch target {
+        case .appleMusic: return "appleMusic"
+        case .spotify:    return "spotify"
+        case .youtube:    return "youtube"
+        case .playingNow:
+            switch activeLabel {
+            case "SPOTIFY": return "spotify"
+            case "MUSIC":   return "appleMusic"
+            case "YOUTUBE": return "youtube"
+            default:
+                if let activeLabel, !activeLabel.isEmpty {
+                    return "app.\(activeLabel.lowercased())"
+                }
+                return "playingNow"
+            }
+        }
+    }
+
+    private func savePerAppPreset(_ chosen: FeelPreset, for target: AppFocusTarget, activeLabel: String?) {
+        let key = Self.focusPresetKey(for: target, activeLabel: activeLabel)
+        UserDefaults.standard.set(chosen.rawValue, forKey: "vibepad.focusPreset.\(key)")
+    }
+
+    private func recallPerAppPreset(for target: AppFocusTarget, activeLabel: String?) {
+        let key = Self.focusPresetKey(for: target, activeLabel: activeLabel)
+        if let raw = UserDefaults.standard.string(forKey: "vibepad.focusPreset.\(key)") {
+            let remembered = FeelPreset.fromStored(raw)
+            if preset != remembered {
+                preset = remembered
+            }
+        } else if key == "youtube" && preset != .cinema {
+            // Sensible first-time Cinema default for YouTube (overridden immediately if user picks another preset)
+            preset = .cinema
         }
     }
 
@@ -691,6 +1154,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 self.isSystemAsleep = true
                 self.hapticEngine.setFourFingerTapEnabled(false)
+                self.syncMacHapticsMonitor()
                 self.reconcileEngineState()
             }
         }
@@ -704,6 +1168,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 self.isSystemAsleep = false
                 self.hapticEngine.setFourFingerTapEnabled(self.fourFingerTapEnabled)
+                self.syncMacHapticsMonitor()
                 self.hapticEngine.triggerVelvetFadeIn()
                 self.reconcileEngineState()
             }
@@ -743,8 +1208,27 @@ final class VibeController: ObservableObject {
         appFocusMonitor.onFocusChange = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let prevLabel = self.appFocusSnapshot.activeAppLabel
                 self.appFocusSnapshot = snapshot
+                if self.appFocusEnabled,
+                   let newLabel = snapshot.activeAppLabel,
+                   newLabel != prevLabel {
+                    self.recallPerAppPreset(for: self.appFocusTarget, activeLabel: newLabel)
+                }
                 self.reconcileEngineState()
+            }
+        }
+
+        macHapticsMonitor.onMacHaptic = { [weak self] kind in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.macHapticsEnabled,
+                      !self.isPausedForCall,
+                      !self.isPausedForLowPower,
+                      !self.isSystemAsleep,
+                      !self.isDrawMode,
+                      !self.isRingtoneSyncActive else { return }
+                self.hapticEngine.playMacHaptic(kind, intensity: Float(self.intensity))
             }
         }
 
@@ -752,6 +1236,14 @@ final class VibeController: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.handleFourFingerTapToggle()
             }
+        }
+    }
+
+    private func syncMacHapticsMonitor() {
+        if macHapticsEnabled && !isSystemAsleep {
+            macHapticsMonitor.start()
+        } else {
+            macHapticsMonitor.stop()
         }
     }
 
@@ -797,16 +1289,22 @@ final class VibeController: ObservableObject {
 
     private func syncAnalyzerConfig() {
         if isRingtoneSyncActive {
-            audioAnalyzer.configure(vocalEnabled: false, ringtoneMode: true, visualMode: .ringtone)
+            audioAnalyzer.configure(vocalEnabled: false, cinemaEnabled: false, ringtoneMode: true, visualMode: .ringtone)
             return
         }
         let mode: DSPVisualMode
         switch preset {
         case .lyrics:   mode = .lyrics
         case .fullSong: mode = .fullSong
+        case .cinema:   mode = .cinema
         default:        mode = .bass
         }
-        audioAnalyzer.configure(vocalEnabled: preset.needsVocalDSP, ringtoneMode: false, visualMode: mode)
+        audioAnalyzer.configure(
+            vocalEnabled: preset.needsVocalDSP,
+            cinemaEnabled: preset.needsCinemaDSP,
+            ringtoneMode: false,
+            visualMode: mode
+        )
     }
 
     // MARK: - Unified Engine Reconciliation
@@ -1019,10 +1517,12 @@ final class VibeController: ObservableObject {
                 } else {
                     switch currentPreset {
                     case .lyrics:
-                        onsetPeak = max(frame.syllableOnset, frame.consonantEnergy * 0.65)
+                        onsetPeak = max(frame.syllableOnset, frame.consonantEnergy * 0.45)
                     case .fullSong:
-                        onsetPeak = max(frame.kickOnset, frame.syllableOnset * 0.90)
-                    case .rhythm, .rhythmBass:
+                        onsetPeak = max(frame.kickOnset, frame.syllableOnset * 0.85)
+                    case .cinema:
+                        onsetPeak = max(frame.cinemaImpact, frame.cinemaLFE * 0.72)
+                    case .rhythmBass:
                         onsetPeak = max(frame.kickOnset, frame.rhythmOnset * 0.80)
                     case .bassOnly, .subtle:
                         onsetPeak = frame.kickOnset
@@ -1561,7 +2061,7 @@ private struct VibePopoverView: View {
     @AppStorage("vibepad.appFocusEnabled") private var storedAppFocusEnabled: Bool = false
     @AppStorage("vibepad.appFocusTarget") private var storedAppFocusTargetRaw: String = AppFocusTarget.playingNow.rawValue
     @AppStorage("vibepad.headphonesOnly") private var storedHeadphonesOnly: Bool = false
-    @AppStorage("vibepad.velvetFadeIn") private var storedVelvetFadeIn: Bool = true
+    @AppStorage("vibepad.macHaptics") private var storedMacHaptics: Bool = false
     @AppStorage("vibepad.fourFingerTap") private var storedFourFingerTap: Bool = false
     @AppStorage("vibepad.pauseOnCall") private var storedPauseOnCall: Bool = true
     @AppStorage("vibepad.pauseInLowPowerMode") private var storedPauseInLowPower: Bool = true
@@ -1599,7 +2099,7 @@ private struct VibePopoverView: View {
         return controller.isEnabled && !controller.isPausedForNoHeadphones && !controller.isWaitingForFocusedApp && !isSleeping
     }
 
-    private let topRowPresets: [FeelPreset] = [.bassOnly, .rhythm, .rhythmBass]
+    private let topRowPresets: [FeelPreset] = [.bassOnly, .rhythmBass, .cinema]
     private let bottomRowPresets: [FeelPreset] = [.lyrics, .fullSong, .subtle]
 
     var body: some View {
@@ -1760,11 +2260,16 @@ private struct VibePopoverView: View {
                 )
 
                 ModeToggleRow(
-                    title: "Velvet Fade-In",
-                    subtext: "(Smoothly ramps vibrations in when playback starts)",
-                    isOn: storedVelvetFadeIn,
+                    title: "Mac Haptics",
+                    subtext: "(Crisp clicks on Volume, Brightness, Spaces & App Switch)",
+                    isOn: storedMacHaptics,
                     palette: palette,
-                    action: { storedVelvetFadeIn.toggle() }
+                    action: {
+                        storedMacHaptics.toggle()
+                        if storedMacHaptics {
+                            controller.triggerMacHapticsPreview()
+                        }
+                    }
                 )
 
                 ModeToggleRow(
@@ -1812,7 +2317,7 @@ private struct VibePopoverView: View {
 
             dividerLine
 
-            // 8. Footer: Launch at Login + Hotkey + About + Quit + V2 Versioned Corner Credits
+            // 8. Footer: Launch at Login + Hotkey + About + Quit + V3 Versioned Corner Credits
             VStack(alignment: .leading, spacing: 6.5) {
                 HStack(alignment: .center, spacing: 8) {
                     ThemedCheckbox(
@@ -1879,7 +2384,7 @@ private struct VibePopoverView: View {
             controller.appFocusTarget = resolvedFocusTarget
             controller.appFocusEnabled = storedAppFocusEnabled
             controller.headphonesOnly = storedHeadphonesOnly
-            controller.velvetFadeIn = storedVelvetFadeIn
+            controller.macHapticsEnabled = storedMacHaptics
             controller.fourFingerTapEnabled = storedFourFingerTap
             controller.pauseOnCall = storedPauseOnCall
             controller.pauseInLowPowerMode = storedPauseInLowPower
@@ -1890,8 +2395,8 @@ private struct VibePopoverView: View {
         .onChange(of: storedHeadphonesOnly) { _, newVal in
             controller.headphonesOnly = newVal
         }
-        .onChange(of: storedVelvetFadeIn) { _, newVal in
-            controller.velvetFadeIn = newVal
+        .onChange(of: storedMacHaptics) { _, newVal in
+            controller.macHapticsEnabled = newVal
         }
         .onChange(of: storedFourFingerTap) { _, newVal in
             controller.fourFingerTapEnabled = newVal

@@ -1,8 +1,9 @@
 // AudioAnalyzer.swift
-// VibePAD V2 — System Audio Capture (Core Audio Process Taps), 100 Hz (10 ms) vDSP Bass/Beat
-// & Peak-Articulation Vocal Engine (21.3 ms Phoneme FFT + 512-pt Boersma/Comb Pitch + 12 kHz
-// Order-14 LPC Formant Fusion + Ordered Peaks + Onset-Reset Median3 + 2.6–8.2 kHz Sibilance),
-// plus Event-Driven App Focus, Call, Output Route, and Ringtone Monitors.
+// VibePAD V3 — System Audio Capture (Core Audio Process Taps), 100 Hz (10 ms) vDSP Bass/Beat,
+// IMAX/DualSense Cinema LFE + Active Dialog Gate, Soft "Velvet Voice" Vocal Formant DSP
+// (21.3 ms Phoneme FFT + 512-pt Boersma/Comb Pitch + 12 kHz Order-14 LPC + Ordered F1/F2 <= 2.32 kHz
+// + Onset-Reset Median3 + Warm 1.65–2.35 kHz Airy Consonants), plus Event-Driven App Focus,
+// Call, Output Route, and Ringtone Monitors.
 //
 // Zero third-party dependencies, zero heap allocations in audio IO & DSP hot paths,
 // zero background polling, closed-popover spectrum bypass, and automatic silence sleep (~2.5 s).
@@ -28,6 +29,7 @@ enum DSPVisualMode: Int {
     case lyrics = 1
     case fullSong = 2
     case ringtone = 3
+    case cinema = 4
 }
 
 // MARK: - Zero-Allocation 3-Frame Median Filter (Exact nospeaker Glottal/Formant Stability)
@@ -1384,6 +1386,7 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var isRunning: Bool = false
     private var isSleeping: Bool = false
     private var vocalModeEnabled: Bool = false
+    private var cinemaModeEnabled: Bool = false
     private var ringtoneModeEnabled: Bool = false
     private var spectrumEnabled: Bool = false
     private var visualMode: DSPVisualMode = .bass
@@ -1449,21 +1452,27 @@ final class AudioAnalyzer: @unchecked Sendable {
     // Adaptive AGC & onset detection state (touched only on dspQueue)
     private var agcPeak: Float = 0.04
     private var vocalAgcPeak: Float = 0.018
+    private var cinemaAgcPeak: Float = 0.055
     private var ringtoneAgcPeak: Float = 0.025
     private var subAvg: Float = 0.001
     private var kickAvg: Float = 0.001
     private var rhythmAvg: Float = 0.001
     private var vocalAvg: Float = 0.001
+    private var cinemaImpactAvg: Float = 0.002
     private var ringtoneAvg: Float = 0.001
     private var prevKickVal: Float = 0
     private var prevRhythmVal: Float = 0
     private var prevVocalVal: Float = 0
     private var prevConsonantVal: Float = 0
+    private var prevCinemaImpact: Float = 0
     private var prevRingtoneVal: Float = 0
     private var lastKickOnsetTime: CFTimeInterval = 0
     private var lastRhythmOnsetTime: CFTimeInterval = 0
     private var lastSyllableOnsetTime: CFTimeInterval = 0
+    private var lastVoicedVocalTime: CFTimeInterval = 0
+    private var lastCinemaImpactTime: CFTimeInterval = 0
     private var lastRingtoneOnsetTime: CFTimeInterval = 0
+    private var smoothDialogGate: Float = 0.0
     private var smoothCentroidHz: Double = 78.0
     private var trackedF0: Double = 165.0
     private var trackedF1: Double = 500.0
@@ -1535,9 +1544,10 @@ final class AudioAnalyzer: @unchecked Sendable {
 
     // MARK: - Configuration & Lifecycle
 
-    func configure(vocalEnabled: Bool, ringtoneMode: Bool = false, visualMode: DSPVisualMode) {
+    func configure(vocalEnabled: Bool, cinemaEnabled: Bool = false, ringtoneMode: Bool = false, visualMode: DSPVisualMode) {
         os_unfair_lock_lock(&stateLock)
         self.vocalModeEnabled = vocalEnabled
+        self.cinemaModeEnabled = cinemaEnabled
         self.ringtoneModeEnabled = ringtoneMode
         self.visualMode = visualMode
         os_unfair_lock_unlock(&stateLock)
@@ -1887,21 +1897,27 @@ final class AudioAnalyzer: @unchecked Sendable {
     private func resetDSPState() {
         agcPeak = 0.04
         vocalAgcPeak = 0.018
+        cinemaAgcPeak = 0.055
         ringtoneAgcPeak = 0.025
         subAvg = 0.001
         kickAvg = 0.001
         rhythmAvg = 0.001
         vocalAvg = 0.001
+        cinemaImpactAvg = 0.002
         ringtoneAvg = 0.001
         prevKickVal = 0
         prevRhythmVal = 0
         prevVocalVal = 0
         prevConsonantVal = 0
+        prevCinemaImpact = 0
         prevRingtoneVal = 0
         lastKickOnsetTime = 0
         lastRhythmOnsetTime = 0
         lastSyllableOnsetTime = 0
+        lastVoicedVocalTime = 0
+        lastCinemaImpactTime = 0
         lastRingtoneOnsetTime = 0
+        smoothDialogGate = 0.0
         smoothCentroidHz = 78.0
         trackedF0 = 165.0
         trackedF1 = 500.0
@@ -2220,7 +2236,8 @@ final class AudioAnalyzer: @unchecked Sendable {
         side2048: [Float],
         sampleRate sr: Double,
         now: CFTimeInterval,
-        vocalMode: Bool
+        vocalMode: Bool,
+        cinemaMode: Bool = false
     ) -> TactileFrame {
         guard mid2048.count >= fftSize, side2048.count >= fftSize else {
             return TactileFrame(isSilent: true)
@@ -2239,11 +2256,13 @@ final class AudioAnalyzer: @unchecked Sendable {
             wasVoicedPrev = false
             return TactileFrame(isSilent: true)
         }
+        let visMode: DSPVisualMode = cinemaMode ? .cinema : (vocalMode ? .lyrics : .bass)
         return computeTactileFrame(
             now: now,
             runVocalDSP: vocalMode,
+            runCinemaDSP: cinemaMode,
             runRingtoneDSP: false,
-            currentVisual: vocalMode ? .lyrics : .bass,
+            currentVisual: visMode,
             computeSpectrum: false
         )
     }
@@ -2256,6 +2275,7 @@ final class AudioAnalyzer: @unchecked Sendable {
         let silentDuration = now - lastNonSilentTime
         let currentRMS = latestInputRMS
         let runVocalDSP = vocalModeEnabled
+        let runCinemaDSP = cinemaModeEnabled
         let runRingtoneDSP = ringtoneModeEnabled
         let currentVisual = visualMode
         let wantSpectrum = spectrumEnabled
@@ -2284,11 +2304,12 @@ final class AudioAnalyzer: @unchecked Sendable {
             return
         }
 
-        // 1. Copy latest 2048 Mid samples (plus Side samples when vocal Mid/Side isolation is active)
-        ringBuffer.copyLatest(count: fftSize, midDest: &timeBuffer, sideDest: &sideTimeBuffer, includeSide: runVocalDSP)
+        // 1. Copy latest 2048 Mid samples (plus Side samples when Vocal or Cinema Mid/Side analysis is active)
+        ringBuffer.copyLatest(count: fftSize, midDest: &timeBuffer, sideDest: &sideTimeBuffer, includeSide: runVocalDSP || runCinemaDSP)
         let frame = computeTactileFrame(
             now: now,
             runVocalDSP: runVocalDSP,
+            runCinemaDSP: runCinemaDSP,
             runRingtoneDSP: runRingtoneDSP,
             currentVisual: currentVisual,
             computeSpectrum: wantSpectrum
@@ -2299,6 +2320,7 @@ final class AudioAnalyzer: @unchecked Sendable {
     private func computeTactileFrame(
         now: CFTimeInterval,
         runVocalDSP: Bool,
+        runCinemaDSP: Bool,
         runRingtoneDSP: Bool,
         currentVisual: DSPVisualMode,
         computeSpectrum: Bool
@@ -2438,23 +2460,105 @@ final class AudioAnalyzer: @unchecked Sendable {
             lastRhythmOnsetTime = now
         }
 
-        // 4. PEAK VOCAL ARTICULATION ENGINE (Lyrics & Full Song ONLY — Zero Heap Allocations)
+        // 3b. CINEMA IMAX / DUALSENSE ENGINE (Cinema Mode ONLY — Zero Heap Allocations)
+        //     • Uses true total band energy (sqrt(sumSq), not per-bin average) so wide speech bands
+        //       compare fairly against narrow sub-bass LFE bands!
+        //     • Strict < 78 Hz LFE band sits cleanly BELOW deep male voice fundamentals (90–140 Hz),
+        //       so even deep male narrators stay serene while explosions, thunder, score & footsteps boom!
+        var cinemaLFENorm: Float = 0
+        var cinemaImpactNorm: Float = 0
+        var cinemaDialogMaskOut: Float = 1.0
+
+        if runCinemaDSP {
+            computeMagnitudes2048(source: sideTimeBuffer, into: &sideMagnitudes)
+
+            func bandTotalEnergy(_ spec: [Float], _ range: Range<Int>) -> Float {
+                var sumSq: Float = 0
+                for b in range {
+                    let m = spec[b]
+                    sumSq += m * m
+                }
+                return sqrtf(sumSq)
+            }
+
+            let lfeRange    = binRange(26, 78)     // Strictly below human vocal fundamentals (85+ Hz)!
+            let impactRange = binRange(45, 155)    // Physical footstep / punch / slam thud zone
+            let speechRange = binRange(260, 3200)  // Core human dialog formant band
+
+            let lfeEnergy    = bandTotalEnergy(magnitudes, lfeRange)
+            let impactEnergy = bandTotalEnergy(magnitudes, impactRange)
+
+            // Center-panned dialog total energy (Wiener Mid/Side in 260–3,200 Hz)
+            var speechSqSum: Float = 0
+            for b in speechRange {
+                let m = magnitudes[b]
+                let s = sideMagnitudes[b]
+                let midP = m * m
+                let wiener = max(0.0, (midP - 1.15 * s * s) / (midP + 1e-12))
+                speechSqSum += midP * wiener
+            }
+            let dialogEnergy = sqrtf(speechSqSum)
+
+            // High-floor slow Cinema AGC: preserves theater dynamic contrast (quiet talking never boosted!)
+            let cinemaPeakDrive = max(lfeEnergy * 1.25, impactEnergy * 0.95)
+            if cinemaPeakDrive > cinemaAgcPeak {
+                cinemaAgcPeak += (cinemaPeakDrive - cinemaAgcPeak) * 0.12
+            } else {
+                cinemaAgcPeak = max(0.095, cinemaAgcPeak * 0.9985)
+            }
+
+            let rawLFEGate      = lfeEnergy / max(cinemaAgcPeak, 0.095)
+            let rawImpactScaled = impactEnergy / max(cinemaAgcPeak, 0.095)
+
+            // Active Dialog Suppression:
+            // Pure talking (female OR deep male) has strong dialogEnergy (260–3.2 kHz) and tiny < 78 Hz LFE.
+            // Real explosions, score swells, footsteps & hits have strong < 78 Hz LFE OR low-impact dominance!
+            let dialogToLFE    = dialogEnergy / max(lfeEnergy, 1e-5)
+            let dialogToImpact = dialogEnergy / max(impactEnergy, 1e-5)
+            let hasRealLFE     = lfeEnergy > 0.032 && dialogToLFE < 1.85
+            let hasLowImpact   = impactEnergy > 0.045 && dialogToImpact < 0.72 && lfeEnergy > 0.014
+            let isPureDialog   = !hasRealLFE && !hasLowImpact && (dialogEnergy > 0.015 || dialogToLFE > 1.85)
+
+            let targetDialogGate: Float = isPureDialog ? 0.0 : 1.0
+            let gateCoeff: Float = targetDialogGate > smoothDialogGate ? 0.72 : 0.42
+            smoothDialogGate += (targetDialogGate - smoothDialogGate) * gateCoeff
+            cinemaDialogMaskOut = smoothDialogGate
+
+            // LFE theater rumble (strictly gated above physical sub floor)
+            let lfeAboveFloor = max(0.0, rawLFEGate - 0.12) / 0.88
+            cinemaLFENorm = min(1.0, lfeAboveFloor * smoothDialogGate)
+
+            // Physical shockwave / footstep / punch impulse
+            let gatedImpact = rawImpactScaled * smoothDialogGate
+            cinemaImpactAvg = cinemaImpactAvg * 0.92 + gatedImpact * 0.08
+            let impactDelta = max(0, gatedImpact - prevCinemaImpact)
+            prevCinemaImpact = gatedImpact
+
+            if (now - lastCinemaImpactTime) > 0.075,
+               smoothDialogGate > 0.55,
+               gatedImpact > 0.18,
+               gatedImpact > cinemaImpactAvg * 1.32 || (impactDelta > 0.12 && gatedImpact > 0.24) {
+                cinemaImpactNorm = min(1.0, (gatedImpact - cinemaImpactAvg * 0.48) * 1.55 + impactDelta * 1.05)
+                lastCinemaImpactTime = now
+            }
+        }
+
+        // 4. VELVET VOICE VOCAL ARTICULATION ENGINE (Lyrics & Full Song ONLY — Zero Heap Allocations)
         //    Combines:
         //    • 21.3 ms (1024-pt) crisp phoneme window for razor-sharp syllables & consonants
         //    • Wiener stereo center isolation (|M|^2 - 1.25|S|^2) stripping wide instruments & bass
-        //    • Dual-consensus Pitch Tracking (Autocorrelation + Harmonic Product Spectrum)
-        //    • Harmonic-Comb Vocal Sieve + 12 kHz Order-14 Levinson-Durbin LPC Formant Fusion
-        //    • Zero-lag 3-frame median filter on (f0, F1, F2, F3) + independent sibilance/plosive burst detector
+        //    • 512-pt Boersma Hann-normalized ACF + Octave-proof Harmonic-minus-Valley Comb pitch tracking
+        //    • Tilt-matched Harmonic-Comb + 12 kHz Order-14 LPC ordered formant assignment (F1/F2 <= 2,320 Hz)
+        //    • Onset-reset 3-frame median filter + warm 1,650–2,340 Hz airy consonant whisper detector
         var vocalNorm: Float = 0
         var syllableOnset: Float = 0
         var vocalTonality: Float = 0
         var isVoiced: Bool = false
         var consonantEnergy: Float = 0
-        var consonantHz: Double = 3250.0
-        var outF1Amp: Float = 0.45
+        var consonantHz: Double = 2050.0
+        var outF1Amp: Float = 0.55
         var outF2Amp: Float = 0.45
-        var outF3Amp: Float = 0.10
-        var f3Sharp: Bool = false
+        var outF3Amp: Float = 0.0
 
         if runVocalDSP {
             // 4a. Fine 2048-pt Side FFT (for Boersma 512-pt pitch ACF & Harmonic-Comb accuracy) +
@@ -2679,15 +2783,13 @@ final class AudioAnalyzer: @unchecked Sendable {
                 }
             }
 
-            // 4e. Ordered Linguistic Formant Assignment (`F1 < F2 < F3`) on Fused Vocal-Tract Envelope
+            // 4e. Ordered Linguistic Formant Assignment (`F1 < F2`) on Fused Vocal-Tract Envelope
             let formants = extractOrderedFormants(binHz: binHz, pitchHz: clampedPitch)
             let rawF1Hz = formants.f1Hz
             let rawF1Amp = formants.f1Amp
             let rawF2Hz = formants.f2Hz
             let rawF2Amp = formants.f2Amp
             let rawF3Hz = formants.f3Hz
-            let rawF3Amp = formants.f3Amp
-            f3Sharp = formants.f3Sharp
 
             // 4f. Vocal Presence, Tonality & Full-Band Center Sibilance/Plosive Detector (2.6–8.2 kHz!)
             let tonalRange = binRange(260, 2900)
@@ -2733,7 +2835,16 @@ final class AudioAnalyzer: @unchecked Sendable {
 
             let vowelCore  = phonemeBandRMS(220, 950)
             let vowelForm2 = phonemeBandRMS(950, 2650)
-            let rawWideCymbal = bandRMS(sideMagnitudes, binRange(4500, 11000))
+            // Compute wide stereo cymbal energy on the EXACT same 21.3 ms 1024-pt window as rawSibilantCenter
+            // so brand-new hi-hat transients never outrun the 42.6 ms 2048-pt window!
+            let cymLoBin = max(1, Int(floor(4200.0 / phonemeBinHz)))
+            let cymHiBin = min(vocalHalf1024 - 1, Int(ceil(11000.0 / phonemeBinHz)))
+            var cymSqSum: Float = 0
+            for b in cymLoBin..<cymHiBin {
+                let sv = vocalSideMag1024[b]
+                cymSqSum += sv * sv
+            }
+            let rawWideCymbal = sqrtf(cymSqSum / Float(max(1, cymHiBin - cymLoBin))) * 1.45
 
             let combinedVocalRaw = vowelCore * 0.48 + vowelForm2 * 0.98
             let cymbalRatio = rawWideCymbal / max(combinedVocalRaw + rawSibilantCenter * 0.5, 1e-5)
@@ -2756,38 +2867,49 @@ final class AudioAnalyzer: @unchecked Sendable {
             let vocalDelta = max(0, vocalNorm - prevVocalVal)
             prevVocalVal = vocalNorm
 
-            // Independent Sibilance & Plosive Detector ("s, sh, t, k, ch, f, p, z, v")
-            let sibilantNorm = min(1.0, (rawSibilantCenter / max(vocalAgcPeak, 0.008)) * 0.88)
+            // Independent Soft Airy Sibilance & Plosive Detector ("s, sh, t, k, ch, f, p")
+            // Stricter wide-cymbal rejection (< 0.85) + vocal-context gating prevents instrumental
+            // drum breaks & hi-hats from EVER firing static zaps, while mapping real speech sibilance
+            // (2.6–8.2 kHz) into warm airy 1,650–2,340 Hz (zero 3–4 kHz screech!).
+            let sibilantNorm = min(1.0, (rawSibilantCenter / max(vocalAgcPeak, 0.012)) * 0.82)
             let consonantDelta = max(0, sibilantNorm - prevConsonantVal)
             prevConsonantVal = sibilantNorm
 
             let sibilanceToVowelRatio = rawSibilantCenter / max(vowelCore + vowelForm2 * 0.62, 1e-5)
-            let isUnvoicedConsonant = (cymbalRatio < 1.35) && (
-                (sibilanceToVowelRatio > 0.48 && sibilantNorm > 0.12 && bestACFPeak < 0.55) ||
-                (consonantDelta > 0.11 && sibilantNorm > 0.16 && bestACFPeak < 0.42)
+            let recentVocalContext = (now - lastVoicedVocalTime) < 0.38
+            let cleanSpeechStart = (cymbalRatio < 0.25 && rawSibilantCenter > 0.005)
+            let allowConsonant = (cymbalRatio < 0.85) && (recentVocalContext || cleanSpeechStart)
+
+            let isUnvoicedConsonant = allowConsonant && (
+                (sibilanceToVowelRatio > 0.54 && sibilantNorm > 0.14 && bestACFPeak < 0.50) ||
+                (consonantDelta > 0.13 && sibilantNorm > 0.18 && bestACFPeak < 0.38)
             )
 
             isVoiced = !isUnvoicedConsonant && (bestACFPeak > 0.24 || vocalTonality > 0.34) && vocalNorm > 0.055
+            if isVoiced {
+                lastVoicedVocalTime = now
+            }
 
-            if isUnvoicedConsonant || (!isVoiced && cymbalRatio < 1.35 && sibilantNorm > 0.11) ||
-               (isVoiced && cymbalRatio < 1.25 && sibilanceToVowelRatio > 0.34 && sibilantNorm > 0.20) {
-                consonantEnergy = min(1.0, sibilantNorm + consonantDelta * 0.50)
+            if isUnvoicedConsonant || (!isVoiced && allowConsonant && sibilantNorm > 0.15) {
+                consonantEnergy = min(1.0, sibilantNorm + consonantDelta * 0.42)
                 if sibCentroidDen > 1e-10 {
-                    // Map real acoustic sibilance centroid (2.6–8.2 kHz) smoothly into the actuator's
-                    // crisp audible consonant band (2,550–4,180 Hz: /sh/ lower ~2.7 kHz, /s/ bright ~4.0 kHz!)
+                    // Map real acoustic sibilance (2.6–8.2 kHz) into warm, pleasant airy band (1,650–2,340 Hz)
                     let realCentroid = max(2600.0, min(8200.0, sibCentroidNum / sibCentroidDen))
                     let t = (realCentroid - 2600.0) / (8200.0 - 2600.0)
-                    consonantHz = 2550.0 + t * 1630.0
+                    consonantHz = 1650.0 + t * 690.0
                 }
             }
 
             // Zero-lag 3-frame median filter with INSTANT reset on fresh voiced syllable onsets!
-            // Eliminates the 20 ms word-start formant smear so initial consonant-vowel loci stay sharp!
+            // Applies a smooth soft knee above 2,020 Hz on F2 so vowels stay distinct while strictly <= 2,320 Hz!
             if vocalNorm > 0.055 {
-                let cF0 = max(85.0, min(390.0, bestPitchHz))
-                let cF1 = max(220.0, min(950.0, rawF1Hz))
-                let cF2 = max(620.0, min(2850.0, rawF2Hz))
-                let cF3 = max(1750.0, min(3950.0, rawF3Hz))
+                let cF0 = max(85.0, min(340.0, bestPitchHz))
+                let cF1 = max(235.0, min(920.0, rawF1Hz))
+                let softF2: Double = rawF2Hz <= 2020.0
+                    ? max(620.0, rawF2Hz)
+                    : (2020.0 + 300.0 * tanh((rawF2Hz - 2020.0) / 480.0))
+                let cF2 = max(620.0, min(2320.0, softF2))
+                let cF3 = max(1750.0, min(2400.0, rawF3Hz))
 
                 if isVoiced && !wasVoicedPrev {
                     if bestACFPeak > 0.22 {
@@ -2808,10 +2930,11 @@ final class AudioAnalyzer: @unchecked Sendable {
             }
             wasVoicedPrev = isVoiced
 
-            let ampSum = max(rawF1Amp + rawF2Amp + (f3Sharp ? rawF3Amp : 0), 1e-6)
+            // Pure F1 + F2 Velvet Voice normalization (retires screechy 3–4 kHz F3)
+            let ampSum = max(rawF1Amp + rawF2Amp, 1e-6)
             outF1Amp = rawF1Amp / ampSum
             outF2Amp = rawF2Amp / ampSum
-            outF3Amp = f3Sharp ? (rawF3Amp / ampSum) : 0.0
+            outF3Amp = 0.0
 
             if (now - lastSyllableOnsetTime) > 0.065,
                vocalNorm > 0.14,
@@ -2856,6 +2979,13 @@ final class AudioAnalyzer: @unchecked Sendable {
                         target = max(min(1.0, powf(max(0, rawBar), 0.82)), syllableOnset * 0.58)
                     }
 
+                case .cinema:
+                    let lo = 28.0 * pow(14.0, Double(frac))
+                    let hi = 28.0 * pow(14.0, Double(min(1.0, frac + 0.14)))
+                    let rawBar = bandRMS(magnitudes, binRange(lo, hi)) / max(cinemaAgcPeak, 0.048) * 1.45 * cinemaDialogMaskOut
+                    let shaped = min(1.0, powf(max(0, rawBar), 0.88))
+                    target = max(shaped, offset <= 4 ? max(cinemaImpactNorm, cinemaLFENorm * 0.85) * (1.0 - frac * 1.3) : 0)
+
                 case .bass, .ringtone:
                     let lo = 28.0 * pow(22.0, Double(frac))
                     let hi = 28.0 * pow(22.0, Double(min(1.0, frac + 0.11)))
@@ -2881,6 +3011,9 @@ final class AudioAnalyzer: @unchecked Sendable {
             kickOnset: kickOnset,
             rhythmOnset: rhythmOnset,
             bassCentroidHz: smoothCentroidHz,
+            cinemaLFE: cinemaLFENorm,
+            cinemaImpact: cinemaImpactNorm,
+            cinemaDialogMask: cinemaDialogMaskOut,
             vocalEnergy: vocalNorm,
             syllableOnset: syllableOnset,
             vocalTonality: vocalTonality,

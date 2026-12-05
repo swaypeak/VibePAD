@@ -10,30 +10,32 @@ Built off [`os6/nospeaker`](https://github.com/os6/nospeaker)'s `MultitouchSuppo
 
 ## Features
 
-### 6 Musical Feel Presets
+### 6 Musical & Cinematic Feel Presets
 - **Bass Only** — Deep sub-bass bed (`62–100 Hz`) paired with a pitch-dropping kick thump (`62–142 Hz`).
-- **Rhythm** — Full drum pocket blending deep kicks with crisp snare/clap taps (`170–204 Hz`).
-- **Rhythm + Bass** — Dual-layer tactile groove separating deep 808/kick weight and crisp rhythmic snaps simultaneously.
-- **Lyrics** — Maximum real-time vocal articulation (pushed off `nospeaker`). Uses a `21.3 ms` (1024-pt) phoneme window, Wiener stereo **Mid-Side** center isolation, 512-pt **Boersma Hann-normalized autocorrelation + octave-proof harmonic-minus-valley comb** pitch (`f0`) tracking, tilt-matched **Harmonic-Comb + 12 kHz Order-14 LPC** ordered formant extraction (`F1 < F2 < F3`), onset-reset 3-frame median filtering, upward speech compression (`pow 0.45`, crisp `4 ms / 18 ms` attack/release), frequency-compensated pitch-synchronous glottal actuation (`1.15x` Gaussian overlap-add), and full-band `2.6–8.2 kHz` center sibilance/plosive bursts (`s/sh/t/k/p/f/ch`).
-- **Full Song** — Weaves deep sub-bass/kick punch (`62–132 Hz`) right alongside pitch-synchronous vocal formants (`F1 + F2`), transitioning seamlessly to punchy bass+rhythm during instrumental breaks.
+- **Rhythm + Bass** — Dual-layer tactile groove separating deep 808/kick weight and crisp rhythmic snaps (`176–206 Hz`) simultaneously.
+- **Cinema** — IMAX / DualSense mode with active center-dialog suppression so casual movie or YouTube talking stays serene while `< 78 Hz` LFE swells, footsteps, punches, and explosions hit with full dynamic contrast.
+- **Lyrics** — V3 **Velvet Voice** soft vocal articulation (built off `nospeaker`). Uses a `21.3 ms` phoneme window, Wiener stereo Mid/Side isolation, 512-pt Boersma/Comb pitch tracking, 12 kHz Order-14 LPC + Harmonic-Comb ordered `F1 + F2` formants capped cleanly at `≤ 2,320 Hz`, per-pulse `24 ms` articulatory tongue-slew glides, `1.36×` Gaussian FOF overlap-add, a rattle-free linear ceiling (`≤ 0.48`), warm chest fundamental body, and feather-soft `1.65–2.35 kHz` airy consonants (`≤ 0.15`).
+- **Full Song** — Weaves deep sub-bass/kick punch (`62–132 Hz`) right alongside warm `F1 + F2` vocals, transitioning seamlessly to punchy bass+rhythm during instrumental breaks.
 - **Subtle** — Featherweight background pulse designed for focus, coding, or writing.
 
-### Multi-Finger **Draw** Mode (2 Textures) & **App Focus**
-- **Draw** toggle with a compact Apple-style bubble dropdown right beside it (`Regular`, `Micro-Clicks`), tracking up to 10 simultaneous fingers via `MultitouchSupport` contact frames (with pointer fallback):
+### Multi-Finger Silent **Draw** Mode (4 Textures) & **App Focus**
+- **Draw** toggle with a compact Apple-style bubble dropdown (`Regular`, `Micro-Clicks`, `Strings`, `Elastic`), strictly within the `60–215 Hz` silent tactile band and tracking up to 10 simultaneous fingers:
   - **Regular** — Full V1 multi-finger draw feel: adaptive pencil grain on slow strokes blending into lush resonant glides on fast strokes.
   - **Micro-Clicks** — Crisp discrete mechanical detent ticks triggered at fixed physical travel intervals.
+  - **Strings** — 8 virtual vertical silent bass strings (`65–204 Hz`) that pluck crisply as fingers strum across them.
+  - **Elastic** — Pull away from your touch-down anchor for tightening tension ticks (`76–200 Hz`) and a two-pulse snap-back recoil on release.
 - **App Focus** toggle with a compact Apple-style bubble dropdown (`Playing Now`, `Apple Music`, `Spotify`, `YouTube`) powered by event-driven CoreAudio process taps (`CATapDescription(stereoMixdownOfProcesses:)`):
-  - Isolates only the chosen player (blocking notification chimes, alerts, and other apps) and completely tears down the audio tap for **0% CPU** whenever that app isn't playing.
+  - Isolates only the chosen player (blocking notification chimes, alerts, and other apps), remembers your preferred Feel preset automatically per app, and completely tears down the audio tap for **0% CPU** whenever that app isn't playing.
 
-### Tactile Polish, Themes & Smart Automation
-- **Ringtone Vibration Sync** — Event-driven CoreAudio process monitor (`kAudioHardwarePropertyProcessObjectList` + `kAudioProcessPropertyIsRunningOutput`/`Input`) detects incoming calls (FaceTime, iPhone Continuity, Zoom, Discord, WhatsApp, Teams, Slack) and taps the ringing process directly so the trackpad vibrates 1:1 with your ringtone.
+### Tactile Polish, Mac Haptics, Themes & Smart Automation
+- **Mac Haptics** — Zero-polling, zero-permission tactile clicks on Volume/Mute (native CoreAudio output device listeners with pitch climb & 0%/100% end-stop bump), Brightness (`DisplayServices` native notifications with Auto-Brightness drift filtering), Desktop Space swipes (`activeSpaceDidChangeNotification`), and App Switching (`didActivateApplicationNotification`).
+- **Built-In Velvet Fade-In & Ringtone Sync** — Smooth ~350 ms ease-out gain ramp on playback start and event-driven incoming call ringtone sync running cleanly in the background with zero menu clutter.
 - **Animated Peace-Sign Menu Bar Icon** — Template vector icon adapting automatically to light/dark menu bars, driven by a coupled harmonic micro-oscillation when active and zero timers/redraws when idle or paused.
 - **3 Live Themes (`@AppStorage`)** — Switch instantly via 3 small circular swatches:
   1. **Black & White** — Obsidian `#000000` background, white typography, monochrome controls.
   2. **Clear** — Neutral cloudy frosted glass (`NSVisualEffectView`) with zero blue tint.
   3. **Accent Matching** — Adapts highlights to your macOS system accent color with automatic contrast ink.
 - **Perceptual Low-Intensity Response** — Non-linear concave psychophysical curve (`u^0.66`), dead-zone compensation, and low-intensity transient sharpening keep kicks crisp even between 15% and 45%.
-- **Velvet Fade-In** — Smooth ~350 ms ease-out gain ramp whenever playback wakes from silence or VibePAD turns on.
 - **4-Finger Tap to Pause/Resume** — Optional zero-allocation `MultitouchSupport` gesture recognizer to toggle VibePAD anywhere on the trackpad (rejects swipes/drags and clicks).
 - **Event-Driven Auto-Pause (Zero Polling):**
   - **On a Call** — CoreAudio listener (`kAudioDevicePropertyDeviceIsRunningSomewhere`) on the default mic catches FaceTime, Zoom, Discord, Meet, Slack, etc.
@@ -47,9 +49,9 @@ Built off [`os6/nospeaker`](https://github.com/os6/nospeaker)'s `MultitouchSuppo
 
 ## Hardware Safety Guarantees
 
-- **Hard Ceiling:** `hardMaxLevel` is strictly capped at `0.90` so the Force Touch Taptic Engine is never overdriven past normal operating strength.
-- **Normalized Tones:** All multi-tone actuation dictionaries normalize amplitudes to sum to `1.0` (preventing driver stalling) and clamp durations safely to `2.6–40 ms`.
-- **Safe Frequency Windows:** Bass, rhythm, subtle, draw, and ringtone modes are strictly clamped to `60–215 Hz`; pitch-synchronous vocal formant modes (`Lyrics` and `Full Song`) are capped at `≤ 4,200 Hz`.
+- **Hard Ceiling:** `hardMaxLevel` is strictly capped at `0.90` (`Lyrics` capped softly at `≤ 0.48` for rattle-free warm vocals) so the Force Touch Taptic Engine is never overdriven.
+- **Normalized Tones:** All multi-tone actuation dictionaries normalize amplitudes to sum to `1.0` (preventing driver stalling) and clamp durations safely to `3.0–40 ms`.
+- **Safe Frequency Windows:** Bass, rhythm+bass, cinema, subtle, draw (all 4 textures), mac haptics, and ringtone modes are strictly clamped to `60–215 Hz`; Velvet Voice vocal formant modes (`Lyrics` and `Full Song`) are warmly capped at `≤ 2,420 Hz`.
 - **Clean Teardown:** Properly closes `MTActuatorClose` and stops audio taps on sleep/quit.
 
 ---
