@@ -1,16 +1,15 @@
 // VibePADApp.swift
-// VibePAD V3 — "acoustics you can feel"
+// VibePAD V4 — "acoustics you can feel"
 // Native macOS Menu Bar Background App (Pure Swift, Zero Third-Party Dependencies)
 //
-// Features:
-// - Organic animated peace-sign template menu bar icon (0 idle timers/redraws)
-// - 3 live themes (Black & White, Clear neutral frosted glass, Accent Matching) via @AppStorage
-// - 6 feel presets (Bass Only, Rhythm + Bass, Cinema [IMAX LFE + dialog gate], Lyrics [Velvet Voice], Full Song, Subtle)
-// - Multi-finger silent Draw mode with 4-texture Apple-style dropdown (Regular, Micro-Clicks, Strings, Elastic)
-// - Event-driven App Focus with dropdown (Playing Now, Apple Music, Spotify, YouTube) + Smart Per-App Preset Memory
-// - Mac Haptics toggle (zero-permission Space swipes + Volume/Brightness key micro-ticks)
-// - Built-in Velvet Fade-In & Ringtone Sync, Call/Low-Power/Headphones Auto-Off (zero polling)
-// - 4-Finger Tap gesture toggle, ⌥⇧V global hotkey, Launch at Login, V3 version stamp
+// Architecture:
+// - VibeEngine: Force Touch trackpad tactile synth (6 presets, Drop-Bloom, Live Mic claps,
+//   4-texture Draw, independent Mac Haptics intensity & meter, Velvet Fade-In, Ringtone Sync, 4-Finger Tap)
+// - VibeLightEngine: CoreBrightness.framework MacBook keyboard lighting (Music Glow, Beat Pulse,
+//   Vocal Glow, Calm Breath, Keep Soft Base Glow, Drop-Bloom, exact original brightness restoration)
+// - AudioAnalyzer: Single-pass 100 Hz CoreAudio/vDSP DSP shared across both engines + Live Mic
+// - VibeUpdater: Zero-background-cost one-click GitHub release updater with CryptoKit SHA-256 verification
+// - Premium First-Time Setup Only walkthrough with top-right "I'll learn it myself" quick-skip
 
 import AppKit
 import AudioToolbox
@@ -23,9 +22,31 @@ import QuartzCore
 import ServiceManagement
 import SwiftUI
 
-// MARK: - App Version Constant
+// MARK: - App Version & Section Constants
 
-private let kVibePADVersionTag = "V3"
+private let kVibePADVersionTag = "V4"
+private let kFirstTimeSetupKey = "vibepad.v4.firstTimeSetupDone"
+
+enum PopoverSection: String, CaseIterable, Identifiable {
+    case trackpad        = "trackpad"
+    case keyboardLighting = "keyboardLighting"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .trackpad:         return "Trackpad"
+        case .keyboardLighting: return "Keyboard Lighting"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .trackpad:         return "hand.tap"
+        case .keyboardLighting: return "keyboard"
+        }
+    }
+}
 
 // MARK: - App Theme & Dynamic Palette
 
@@ -58,8 +79,8 @@ private struct ThemePalette {
 
     var textMuted: Color {
         switch theme {
-        case .blackWhite, .accent: return Color(white: 0.62)
-        case .clear: return isDark ? Color.white.opacity(0.70) : Color.black.opacity(0.58)
+        case .blackWhite, .accent: return Color(white: 0.64)
+        case .clear: return isDark ? Color.white.opacity(0.72) : Color.black.opacity(0.58)
         }
     }
 
@@ -110,12 +131,9 @@ private struct ThemePalette {
 
     var activeInk: Color {
         switch theme {
-        case .blackWhite:
-            return .black
-        case .clear:
-            return isDark ? .black : .white
-        case .accent:
-            return Self.contrastingAccentInk()
+        case .blackWhite: return .black
+        case .clear:      return isDark ? .black : .white
+        case .accent:     return Self.contrastingAccentInk()
         }
     }
 
@@ -213,7 +231,6 @@ private final class PeaceIconAnimator {
             return
         }
 
-        // Coupled dual-frequency harmonic vibration: smooth & organic, settles cleanly to rest
         phase += dt * (26.0 + smoothEnergy * 24.0)
         let amp = smoothEnergy
         let dx = sin(phase) * (0.35 + amp * 1.10)
@@ -333,11 +350,6 @@ private final class BrightnessCallbackRegistry: @unchecked Sendable {
     }
 }
 
-/// Native event-driven macOS system haptic monitor requiring ZERO Accessibility / Input Monitoring
-/// permissions and ZERO background polling:
-/// • Volume & Mute: CoreAudio property listeners on the default output device (tracks AirPods/Speakers live)
-/// • Brightness: DisplayServices native brightness notification bridge (filters Auto-Brightness micro-drifts)
-/// • Desktop Spaces & App Switching: NSWorkspace notifications
 final class MacHapticsMonitor: @unchecked Sendable {
     var onMacHaptic: (@Sendable (MacHapticKind) -> Void)?
 
@@ -354,7 +366,7 @@ final class MacHapticsMonitor: @unchecked Sendable {
     private var isMonitoring: Bool = false
     private var startedAt: CFTimeInterval = 0
 
-    // CoreAudio Volume & Mute state (touched only on `queue`)
+    // CoreAudio Volume & Mute state
     private var defaultOutputListener: AudioObjectPropertyListenerBlock?
     private var watchedOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var volumeListener: AudioObjectPropertyListenerBlock?
@@ -364,7 +376,7 @@ final class MacHapticsMonitor: @unchecked Sendable {
     private var lastMuted: Bool?
     private var lastVolumeFire: CFTimeInterval = 0
 
-    // DisplayServices Brightness state (touched only on `queue`)
+    // DisplayServices Brightness state
     private var dsHandle: UnsafeMutableRawPointer?
     private var dsGetBrightness: DSGetBrightness?
     private var dsRegister: DSRegister?
@@ -374,7 +386,7 @@ final class MacHapticsMonitor: @unchecked Sendable {
     private var lastBrightness: Float = -1
     private var lastBrightnessFire: CFTimeInterval = 0
 
-    // NSWorkspace Space & App Switch observers (touched only on main queue)
+    // NSWorkspace Space & App Switch observers
     private var spaceObserver: NSObjectProtocol?
     private var appObserver: NSObjectProtocol?
     private var lastSpaceFire: CFTimeInterval = 0
@@ -415,8 +427,6 @@ final class MacHapticsMonitor: @unchecked Sendable {
         }
         stopWorkspaceObservers()
     }
-
-    // MARK: - NSWorkspace Observers (Space Swipes & App Switches)
 
     private func startWorkspaceObservers() {
         guard spaceObserver == nil else { return }
@@ -461,14 +471,11 @@ final class MacHapticsMonitor: @unchecked Sendable {
         }
     }
 
-    // MARK: - CoreAudio Volume / Mute & DisplayServices Brightness (Zero Permissions)
-
     private func startHardwareListeners() {
         guard !isMonitoring else { return }
         isMonitoring = true
         startedAt = CACurrentMediaTime()
 
-        // 1. CoreAudio Default Output Device watcher (rebinds Volume/Mute cleanly on AirPods/Speaker switches)
         var defAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -481,7 +488,6 @@ final class MacHapticsMonitor: @unchecked Sendable {
         _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, queue, defBlock)
         rebindDefaultOutputDevice()
 
-        // 2. DisplayServices Brightness change notifications
         if let dsGet = dsGetBrightness, let dsReg = dsRegister {
             let mainID = CGMainDisplayID()
             var b: Float = -1
@@ -539,7 +545,6 @@ final class MacHapticsMonitor: @unchecked Sendable {
         lastVolume = readVolume(devID)
         lastMuted = readMute(devID)
 
-        // Primary: Virtual Main Volume (works on Built-in Speakers, Headphones, AirPods, Bluetooth)
         var virtAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             mScope: kAudioDevicePropertyScopeOutput,
@@ -552,7 +557,6 @@ final class MacHapticsMonitor: @unchecked Sendable {
             volumeListener = block
             _ = AudioObjectAddPropertyListenerBlock(devID, &virtAddr, queue, block)
         } else {
-            // Fallback: Channel 1 scalar volume for certain USB DACs
             var scalarAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyVolumeScalar,
                 mScope: kAudioDevicePropertyScopeOutput,
@@ -690,14 +694,10 @@ final class MacHapticsMonitor: @unchecked Sendable {
             var newB: Float = -1
             guard dsGet(self.watchedDisplayID, &newB) == 0, newB >= 0 else { return }
 
-            // Ignore initial registration callbacks and tiny macOS Auto-Brightness micro-drifts (< 0.014)
             if self.lastBrightness < 0 || (now - self.startedAt) < 0.25 {
                 self.lastBrightness = newB
                 return
             }
-            // Always track raw brightness per callback so smooth macOS Auto-Brightness ramps
-            // (tiny ~0.001–0.004 ambient-light steps when moving/tilting the MacBook) NEVER accumulate
-            // into phantom clicks, while real keyboard Brightness Up/Down steps (>= 0.015) click cleanly!
             let delta = newB - self.lastBrightness
             self.lastBrightness = newB
             guard abs(delta) >= 0.014 else { return }
@@ -715,17 +715,116 @@ final class MacHapticsMonitor: @unchecked Sendable {
     }
 }
 
-// MARK: - Shared App Controller & Unified State Machine
+// MARK: - Lock-Protected Cross-Thread Parameter Mirrors (True Swift 6 Sendable Safety)
+
+private final class AtomicRuntimeMirrors: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        var audioHapticsAllowed: Bool = true
+        var keyboardAudioAllowed: Bool = false
+        var ringtoneActive: Bool = false
+        var intensity: Float = 0.72
+        var preset: FeelPreset = .bassOnly
+        var kbBrightness: Float = 0.80
+        var kbMode: KeyboardLightMode = .musicGlow
+        var kbSoftBase: Bool = true
+        var popoverOpen: Bool = false
+    }
+
+    private var lock = os_unfair_lock()
+    private var state = Snapshot()
+    private var lastUIPushTime: CFTimeInterval = 0
+    private var lastMenuBarPushTime: CFTimeInterval = 0
+    private var lastMenuBarWasSilent: Bool = true
+
+    func updateParams(
+        audioHapticsAllowed: Bool,
+        keyboardAudioAllowed: Bool,
+        ringtoneActive: Bool,
+        intensity: Float,
+        preset: FeelPreset,
+        kbBrightness: Float,
+        kbMode: KeyboardLightMode,
+        kbSoftBase: Bool
+    ) {
+        os_unfair_lock_lock(&lock)
+        state.audioHapticsAllowed = audioHapticsAllowed
+        state.keyboardAudioAllowed = keyboardAudioAllowed
+        state.ringtoneActive = ringtoneActive
+        state.intensity = intensity
+        state.preset = preset
+        state.kbBrightness = kbBrightness
+        state.kbMode = kbMode
+        state.kbSoftBase = kbSoftBase
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        os_unfair_lock_lock(&lock)
+        state.popoverOpen = open
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func snapshot() -> Snapshot {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return state
+    }
+
+    func isPopoverOpen() -> Bool {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return state.popoverOpen
+    }
+
+    func shouldPushThrottle(now: CFTimeInterval, isSilentOrZero: Bool, popoverOpen: Bool) -> (pushUI: Bool, pushMenuBar: Bool) {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        var pushMenuBar = false
+        var pushUI = false
+        if (now - lastMenuBarPushTime) >= 0.040 {
+            if !(isSilentOrZero && lastMenuBarWasSilent) {
+                pushMenuBar = true
+                lastMenuBarPushTime = now
+                lastMenuBarWasSilent = isSilentOrZero
+            }
+        }
+        if popoverOpen && (now - lastUIPushTime) >= 0.022 {
+            pushUI = true
+            lastUIPushTime = now
+        }
+        return (pushUI, pushMenuBar)
+    }
+}
+
+// MARK: - Shared App Controller & Dual-Engine Unified State Machine
 
 @MainActor
 final class VibeController: ObservableObject {
 
-    // Persisted preferences
+    // Strictly First-Time Setup Only State
+    @Published var hasCompletedFirstTimeSetup: Bool {
+        didSet {
+            UserDefaults.standard.set(hasCompletedFirstTimeSetup, forKey: kFirstTimeSetupKey)
+        }
+    }
+    @Published var setupAudioPermissionState: AudioPermissionCheckState = .unchecked
+
+    enum AudioPermissionCheckState: Equatable {
+        case unchecked
+        case granted
+        case needsPermission
+    }
+
+    // Active Popover Section
+    @Published var activeSection: PopoverSection = .trackpad
+
+    // MARK: Trackpad (VibeEngine) Persisted Preferences
     @Published var isEnabled: Bool {
         didSet {
             guard isEnabled != oldValue else { return }
             UserDefaults.standard.set(isEnabled, forKey: "vibepad.enabled")
-            if isEnabled { hapticEngine.triggerVelvetFadeIn() }
+            if isEnabled { vibeEngine.triggerVelvetFadeIn() }
             reconcileEngineState()
         }
     }
@@ -741,7 +840,7 @@ final class VibeController: ObservableObject {
         didSet {
             UserDefaults.standard.set(preset.rawValue, forKey: "vibepad.preset")
             if !preset.usesPitchSyncVocalEngine {
-                hapticEngine.stopPitchSyncVocalLoop()
+                vibeEngine.stopPitchSyncVocalLoop()
             }
             syncAnalyzerConfig()
             updateEngineParams()
@@ -751,7 +850,7 @@ final class VibeController: ObservableObject {
     @Published var isDrawMode: Bool = false {
         didSet {
             guard isDrawMode != oldValue else { return }
-            if !isDrawMode && isEnabled { hapticEngine.triggerVelvetFadeIn() }
+            if !isDrawMode && isEnabled { vibeEngine.triggerVelvetFadeIn() }
             reconcileEngineState()
         }
     }
@@ -760,7 +859,7 @@ final class VibeController: ObservableObject {
         didSet {
             guard drawTexture != oldValue else { return }
             UserDefaults.standard.set(drawTexture.rawValue, forKey: "vibepad.drawTexture")
-            hapticEngine.setDrawTexture(drawTexture)
+            vibeEngine.setDrawTexture(drawTexture)
         }
     }
 
@@ -785,6 +884,14 @@ final class VibeController: ObservableObject {
                 recallPerAppPreset(for: appFocusTarget, activeLabel: nil)
                 appFocusMonitor.setTarget(appFocusTarget)
             }
+        }
+    }
+
+    @Published var liveMicEnabled: Bool = false {
+        didSet {
+            guard liveMicEnabled != oldValue else { return }
+            syncCallMonitor()
+            reconcileEngineState()
         }
     }
 
@@ -814,11 +921,18 @@ final class VibeController: ObservableObject {
         }
     }
 
+    /// Dedicated independent intensity slider (0.0...1.0) just for Mac Haptics!
+    @Published var macHapticsIntensity: Double {
+        didSet {
+            UserDefaults.standard.set(macHapticsIntensity, forKey: "vibepad.macHapticsIntensity")
+        }
+    }
+
     @Published var fourFingerTapEnabled: Bool {
         didSet {
             guard fourFingerTapEnabled != oldValue else { return }
             UserDefaults.standard.set(fourFingerTapEnabled, forKey: "vibepad.fourFingerTap")
-            hapticEngine.setFourFingerTapEnabled(fourFingerTapEnabled && !isSystemAsleep)
+            vibeEngine.setFourFingerTapEnabled(fourFingerTapEnabled && !isSystemAsleep)
         }
     }
 
@@ -839,28 +953,124 @@ final class VibeController: ObservableObject {
         }
     }
 
+    // MARK: Keyboard Lighting (VibeLightEngine) Persisted Preferences
+    @Published var keyboardLightEnabled: Bool {
+        didSet {
+            guard keyboardLightEnabled != oldValue else { return }
+            UserDefaults.standard.set(keyboardLightEnabled, forKey: "vibepad.kb.enabled")
+            syncAnalyzerConfig()
+            reconcileEngineState()
+        }
+    }
+
+    @Published var keyboardBrightness: Double {
+        didSet {
+            guard abs(keyboardBrightness - oldValue) >= 0.0005 else { return }
+            let clamped = max(0.0, min(1.0, keyboardBrightness))
+            if clamped != keyboardBrightness {
+                keyboardBrightness = clamped
+                return
+            }
+            if !applyingExternalKeyboardBrightness {
+                vibeLightEngine.setConjoinedBrightness(Float(clamped))
+            }
+            updateEngineParams()
+            vibeLightEngine.updateCalmBreathParams(
+                ceiling: Float(clamped),
+                keepSoftBaseGlow: keyboardKeepSoftBase
+            )
+            if !shouldRunCalmBreath {
+                keyboardLiveLevel = Float(clamped)
+            }
+        }
+    }
+
+    private var applyingExternalKeyboardBrightness: Bool = false
+
+    @Published var keyboardLightMode: KeyboardLightMode {
+        didSet {
+            guard keyboardLightMode != oldValue else { return }
+            UserDefaults.standard.set(keyboardLightMode.rawValue, forKey: "vibepad.kb.mode")
+            syncAnalyzerConfig()
+            reconcileEngineState()
+        }
+    }
+
+    @Published var keyboardKeepSoftBase: Bool {
+        didSet {
+            guard keyboardKeepSoftBase != oldValue else { return }
+            UserDefaults.standard.set(keyboardKeepSoftBase, forKey: "vibepad.kb.softBase")
+            updateEngineParams()
+            vibeLightEngine.updateCalmBreathParams(
+                ceiling: Float(keyboardBrightness),
+                keepSoftBaseGlow: keyboardKeepSoftBase
+            )
+        }
+    }
+
+    @Published var kbPauseOnCall: Bool {
+        didSet {
+            guard kbPauseOnCall != oldValue else { return }
+            UserDefaults.standard.set(kbPauseOnCall, forKey: "vibepad.kb.pauseOnCall")
+            syncCallMonitor()
+            reconcileEngineState()
+        }
+    }
+
+    @Published var kbPauseInLowPowerMode: Bool {
+        didSet {
+            guard kbPauseInLowPowerMode != oldValue else { return }
+            UserDefaults.standard.set(kbPauseInLowPowerMode, forKey: "vibepad.kb.pauseInLowPowerMode")
+            reconcileEngineState()
+        }
+    }
+
     @Published var launchAtLogin: Bool = false
 
-    // Live runtime state
+    // MARK: Live Runtime State
     @Published var captureState: CaptureState = .stopped
     @Published var isOnCall: Bool = false
     @Published var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var isHeadphonesConnected: Bool = true
     @Published var isSystemAsleep: Bool = false
+    @Published var isScreenAsleep: Bool = false
     @Published var ringingProcessID: AudioObjectID? = nil
     @Published var appFocusSnapshot: AppFocusSnapshot = .empty
+    @Published var isCalibratingMic: Bool = false
+
+    // Trackpad live telemetry
     @Published var liveLevel: Float = 0
     @Published var liveHz: Double = 0
     @Published var isDucked: Bool = false
     @Published var activeDrawFingers: Int = 0
     @Published var spectrumBars: [Float] = Array(repeating: 0, count: 21)
     @Published var beatFlash: Float = 0
+    @Published var dropBloomFlash: Float = 0
+    @Published var clapFlash: Float = 0
     @Published var hardwareWarning: String?
 
-    var onMenuBarPulse: ((Float, Bool, Bool) -> Void)?
+    // Dedicated Mac Haptics live meter telemetry
+    @Published var macHapticsMeterLevel: Float = 0
+    @Published var macHapticsLastBadge: String = ""
+    private var macHapticsDecayTask: Task<Void, Never>?
 
-    private let hapticEngine = HapticEngine()
+    // Keyboard Lighting live telemetry
+    @Published var keyboardLiveLevel: Float = 0
+    @Published var keyboardDropBloom: Float = 0
+    @Published var keyboardHardwareWarning: String?
+
+    // One-Click GitHub Updater state
+    @Published var updateStatus: UpdateStatus = .idle
+    private var updateResetTask: Task<Void, Never>?
+
+    var onMenuBarPulse: ((Float, Bool, Bool) -> Void)?
+    var onFirstTimeSetupCompleted: (() -> Void)?
+
+    // Engines & Monitors
+    private let vibeEngine = VibeEngine()
+    private let vibeLightEngine = VibeLightEngine()
     private let audioAnalyzer = AudioAnalyzer()
+    private let updater = VibeUpdater()
     private let callMonitor = CallActivityMonitor()
     private let outputRouteMonitor = OutputRouteMonitor()
     private let ringtoneMonitor = RingtoneMonitor()
@@ -870,86 +1080,125 @@ final class VibeController: ObservableObject {
     private var powerObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
 
-    // Atomic mirrors read from DSP/Draw queues
-    private var paramLock = os_unfair_lock()
-    private var mirrorAudioHapticsAllowed: Bool = true
-    private var mirrorRingtoneActive: Bool = false
-    private var mirrorIntensity: Float = 0.72
-    private var mirrorPreset: FeelPreset = .bassOnly
-    private var mirrorPopoverOpen: Bool = false
-    private var lastUIPushTime: CFTimeInterval = 0
-    private var lastMenuBarPushTime: CFTimeInterval = 0
-    private var lastMenuBarWasSilent: Bool = true
+    // Lock-protected mirrors shared cleanly across DSP / Calm Breath / Draw threads
+    private let mirrors = AtomicRuntimeMirrors()
 
     private var activeTapMode: ActiveTapMode = .none
     private var appFocusMonitorRunning: Bool = false
     private var drawRunning: Bool = false
+    private var calmBreathRunning: Bool = false
 
     private enum ActiveTapMode: Equatable {
         case none
         case musicGlobal
+        case liveMic
         case appFocus([AudioObjectID])
         case ringtone(AudioObjectID)
     }
 
-    var isPausedForCall: Bool { pauseOnCall && isOnCall }
+    // MARK: Computed Automation & Active Engine States
+
+    var isPausedForCall: Bool { pauseOnCall && isOnCall && !liveMicEnabled }
     var isPausedForLowPower: Bool { pauseInLowPowerMode && isLowPowerMode }
-    var isPausedForNoHeadphones: Bool { headphonesOnly && !isHeadphonesConnected }
+    var isPausedForNoHeadphones: Bool { headphonesOnly && !isHeadphonesConnected && !liveMicEnabled }
 
     var isPausedByAutomation: Bool {
         isPausedForCall || isPausedForLowPower || isPausedForNoHeadphones || isSystemAsleep
     }
 
-    /// True when an incoming call ringtone is actively ringing and Ringtone Sync should vibrate to it.
+    var isKeyboardPausedForCall: Bool { kbPauseOnCall && isOnCall && !liveMicEnabled }
+    var isKeyboardPausedForLowPower: Bool { kbPauseInLowPowerMode && isLowPowerMode }
+    var isKeyboardPausedByAutomation: Bool {
+        isKeyboardPausedForCall || isKeyboardPausedForLowPower || isSystemAsleep || isScreenAsleep
+    }
+
     var isRingtoneSyncActive: Bool {
-        ringtoneSyncEnabled && ringingProcessID != nil && !isPausedForCall && !isSystemAsleep
+        ringtoneSyncEnabled && ringingProcessID != nil && !isPausedForCall && !isSystemAsleep && !liveMicEnabled
     }
 
     var shouldRunMusicSync: Bool {
         !isRingtoneSyncActive && isEnabled && !isDrawMode && !isPausedByAutomation
     }
 
-    var isWaitingForFocusedApp: Bool {
-        shouldRunMusicSync && appFocusEnabled && appFocusSnapshot.processIDs.isEmpty
-    }
-
     var shouldRunDrawMode: Bool {
         !isRingtoneSyncActive && isDrawMode && !isPausedForCall && !isPausedForLowPower && !isSystemAsleep
     }
 
+    var shouldRunKeyboardLighting: Bool {
+        keyboardLightEnabled && vibeLightEngine.isAvailable && !isKeyboardPausedByAutomation
+    }
+
+    var shouldRunKeyboardAudio: Bool {
+        shouldRunKeyboardLighting && keyboardLightMode.needsAudioCapture
+    }
+
+    var shouldRunCalmBreath: Bool {
+        shouldRunKeyboardLighting && !keyboardLightMode.needsAudioCapture
+    }
+
+    var isWaitingForFocusedApp: Bool {
+        !liveMicEnabled && shouldRunMusicSync && appFocusEnabled && appFocusSnapshot.processIDs.isEmpty
+    }
+
+    var anyEngineEnabled: Bool {
+        isEnabled || isDrawMode || keyboardLightEnabled
+    }
+
     init() {
         let defaults = UserDefaults.standard
+        let savedSetupDone    = defaults.bool(forKey: kFirstTimeSetupKey)
         let savedEnabled      = defaults.object(forKey: "vibepad.enabled") as? Bool ?? true
         let savedIntensity    = defaults.object(forKey: "vibepad.intensity") as? Double ?? 0.72
         let savedPreset       = FeelPreset.fromStored(defaults.string(forKey: "vibepad.preset"))
         let savedTexture      = DrawTexture.fromStored(defaults.string(forKey: "vibepad.drawTexture"))
         let savedAppFocusOn   = defaults.object(forKey: "vibepad.appFocusEnabled") as? Bool ?? false
         let savedAppFocusTgt  = AppFocusTarget.fromStored(defaults.string(forKey: "vibepad.appFocusTarget"))
-        let savedRingtone     = true // Intrinsic background ringtone sync (no menu clutter)
         let savedHeadphones   = defaults.object(forKey: "vibepad.headphonesOnly") as? Bool ?? false
         let savedMacHaptics   = defaults.object(forKey: "vibepad.macHaptics") as? Bool ?? false
+        let savedMacHapInt    = defaults.object(forKey: "vibepad.macHapticsIntensity") as? Double ?? 0.78
         let savedFourFinger   = defaults.object(forKey: "vibepad.fourFingerTap") as? Bool ?? false
         let savedCallPause    = defaults.object(forKey: "vibepad.pauseOnCall") as? Bool ?? true
         let savedPowerPause   = defaults.object(forKey: "vibepad.pauseInLowPowerMode") as? Bool ?? true
 
+        let savedKbEnabled    = defaults.object(forKey: "vibepad.kb.enabled") as? Bool ?? false
+        let liveMacKbBright   = vibeLightEngine.isAvailable ? Double(vibeLightEngine.conjoinedBrightness) : 0.80
+        let savedKbMode       = KeyboardLightMode.fromStored(defaults.string(forKey: "vibepad.kb.mode"))
+        let savedKbSoftBase   = defaults.object(forKey: "vibepad.kb.softBase") as? Bool ?? true
+        let savedKbCallPause  = defaults.object(forKey: "vibepad.kb.pauseOnCall") as? Bool ?? true
+        let savedKbPowerPause = defaults.object(forKey: "vibepad.kb.pauseInLowPowerMode") as? Bool ?? true
+
+        self.hasCompletedFirstTimeSetup = savedSetupDone
         self.isEnabled = savedEnabled
         self.intensity = max(0.0, min(1.0, savedIntensity))
         self.preset = savedPreset
         self.drawTexture = savedTexture
         self.appFocusEnabled = savedAppFocusOn
         self.appFocusTarget = savedAppFocusTgt
-        self.ringtoneSyncEnabled = savedRingtone
+        self.ringtoneSyncEnabled = true
         self.headphonesOnly = savedHeadphones
         self.macHapticsEnabled = savedMacHaptics
+        self.macHapticsIntensity = max(0.0, min(1.0, savedMacHapInt))
         self.fourFingerTapEnabled = savedFourFinger
         self.pauseOnCall = savedCallPause
         self.pauseInLowPowerMode = savedPowerPause
-        self.hardwareWarning = hapticEngine.statusMessage
+
+        self.keyboardLightEnabled = savedKbEnabled
+        self.keyboardBrightness = max(0.0, min(1.0, liveMacKbBright))
+        self.keyboardLiveLevel = Float(max(0.0, min(1.0, liveMacKbBright)))
+        self.keyboardLightMode = savedKbMode
+        self.keyboardKeepSoftBase = savedKbSoftBase
+        self.kbPauseOnCall = savedKbCallPause
+        self.kbPauseInLowPowerMode = savedKbPowerPause
+
+        self.hardwareWarning = vibeEngine.statusMessage
+        self.keyboardHardwareWarning = vibeLightEngine.statusMessage
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
-        hapticEngine.setVelvetFadeInEnabled(true) // Built-in smooth Velvet Fade-In
-        hapticEngine.setDrawTexture(savedTexture)
+        vibeEngine.setVelvetFadeInEnabled(true)
+        vibeEngine.setDrawTexture(savedTexture)
         syncAnalyzerConfig()
         wirePipeline()
         installSystemObservers()
@@ -957,31 +1206,52 @@ final class VibeController: ObservableObject {
         syncOutputRouteMonitor()
         syncRingtoneMonitor()
         syncMacHapticsMonitor()
-        hapticEngine.setFourFingerTapEnabled(savedFourFinger)
-        reconcileEngineState()
-    }
+        vibeEngine.setFourFingerTapEnabled(savedFourFinger)
 
-    func setPopoverVisible(_ visible: Bool) {
-        os_unfair_lock_lock(&paramLock)
-        mirrorPopoverOpen = visible
-        os_unfair_lock_unlock(&paramLock)
-
-        // Compute 21-bar FFT/Draw visualizers ONLY while the popover is actually visible!
-        audioAnalyzer.setSpectrumEnabled(visible)
-        hapticEngine.setDrawSpectrumEnabled(visible)
-
-        if !visible {
-            beatFlash = 0
+        // Defer live audio tap until first-time setup completes so Step 1 can cleanly explain
+        // and trigger System Audio Recording Only permission!
+        if savedSetupDone {
+            reconcileEngineState()
         }
     }
 
+    func setPopoverVisible(_ visible: Bool) {
+        mirrors.setPopoverOpen(visible)
+
+        audioAnalyzer.setSpectrumEnabled(visible)
+        vibeEngine.setDrawSpectrumEnabled(visible)
+
+        if visible {
+            if let synced = vibeLightEngine.syncFromHardwareIfIdle() {
+                applyExternalKeyboardBrightness(synced)
+            }
+        } else {
+            beatFlash = 0
+            dropBloomFlash = 0
+            clapFlash = 0
+        }
+    }
+
+    private func applyExternalKeyboardBrightness(_ hwValue: Float) {
+        let clamped = Double(max(0.0, min(1.0, hwValue)))
+        applyingExternalKeyboardBrightness = true
+        keyboardBrightness = clamped
+        applyingExternalKeyboardBrightness = false
+    }
+
     func shutdown() {
+        macHapticsDecayTask?.cancel()
+        updateResetTask?.cancel()
         if let o = powerObserver { NotificationCenter.default.removeObserver(o) }
         if let o = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         if let o = wakeObserver  { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        if let o = screenSleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        if let o = screenWakeObserver  { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         powerObserver = nil
         sleepObserver = nil
         wakeObserver = nil
+        screenSleepObserver = nil
+        screenWakeObserver = nil
 
         macHapticsMonitor.stop()
         appFocusMonitor.stop()
@@ -989,23 +1259,53 @@ final class VibeController: ObservableObject {
         callMonitor.stop()
         outputRouteMonitor.stop()
         audioAnalyzer.stop()
-        hapticEngine.closeMotor()
+        vibeLightEngine.releaseAndRestore(animated: false)
+        vibeEngine.closeMotor()
     }
 
-    // MARK: - User Actions
+    // MARK: - First-Time Setup Only Actions
+
+    func requestFirstLaunchAudioPermission() {
+        let probe = AudioAnalyzer.probeSystemAudioPermission()
+        setupAudioPermissionState = probe.granted ? .granted : .needsPermission
+        if probe.granted {
+            vibeEngine.playQuickSkipTick()
+        }
+    }
+
+    func playOnboardingFeelSample() {
+        vibeEngine.playWelcomeFeelSample(intensity: Float(intensity))
+    }
+
+    func playOnboardingGlowPreview() {
+        vibeLightEngine.playWelcomeGlowPreview()
+    }
+
+    func completeFirstTimeSetup(skipped: Bool) {
+        if skipped {
+            vibeEngine.playQuickSkipTick()
+        } else {
+            vibeEngine.playMicroConfirmation(preset: preset, intensity: Float(intensity))
+        }
+        hasCompletedFirstTimeSetup = true
+        onFirstTimeSetupCompleted?()
+        reconcileEngineState()
+    }
+
+    // MARK: - User Actions (Trackpad, Keyboard Lighting, Live Mic, Mac Haptics, Updater)
 
     func toggleEnabled(withFeedback: Bool = true) {
         if isDrawMode {
             isDrawMode = false
             if withFeedback && !isPausedForCall && !isPausedForLowPower {
-                hapticEngine.playDrawConfirmation(enabled: false, intensity: Float(intensity), texture: drawTexture)
+                vibeEngine.playDrawConfirmation(enabled: false, intensity: Float(intensity), texture: drawTexture)
             }
             return
         }
 
         isEnabled.toggle()
         if withFeedback && !isPausedByAutomation && !isRingtoneSyncActive {
-            hapticEngine.playMicroConfirmation(
+            vibeEngine.playMicroConfirmation(
                 preset: preset,
                 intensity: Float(intensity),
                 turningOff: !isEnabled
@@ -1013,45 +1313,69 @@ final class VibeController: ObservableObject {
         }
     }
 
+    func toggleKeyboardLighting() {
+        if !vibeLightEngine.isAvailable {
+            _ = vibeLightEngine.probeHardware()
+            keyboardHardwareWarning = vibeLightEngine.statusMessage
+        }
+        let turningOn = !keyboardLightEnabled
+        if turningOn, vibeLightEngine.isAvailable, !vibeLightEngine.isAmbientSuppressed, keyboardBrightness < 0.05 {
+            // Only lift from 0% when manually turned all the way down (never fight macOS bright-light auto-shutoff)
+            keyboardBrightness = 0.85
+        }
+        keyboardLightEnabled = turningOn
+        vibeEngine.playAppFocusConfirmation(enabled: keyboardLightEnabled, intensity: Float(intensity))
+    }
+
+    func selectKeyboardLightMode(_ mode: KeyboardLightMode) {
+        keyboardLightMode = mode
+        vibeEngine.playQuickSkipTick()
+    }
+
+    func toggleLiveMic() {
+        liveMicEnabled.toggle()
+        vibeEngine.playAppFocusConfirmation(enabled: liveMicEnabled, intensity: Float(intensity))
+    }
+
     func handleFourFingerTapToggle() {
         guard !isDrawMode && !isRingtoneSyncActive else { return }
         isEnabled.toggle()
         if !isPausedForCall && !isPausedForLowPower {
-            hapticEngine.playFourFingerConfirmation(turningOn: isEnabled, intensity: Float(intensity))
+            vibeEngine.playFourFingerConfirmation(turningOn: isEnabled, intensity: Float(intensity))
         }
     }
 
     func toggleDrawMode() {
         isDrawMode.toggle()
         if !isPausedForCall && !isPausedForLowPower && !isRingtoneSyncActive {
-            hapticEngine.playDrawConfirmation(enabled: isDrawMode, intensity: Float(intensity), texture: drawTexture)
+            vibeEngine.playDrawConfirmation(enabled: isDrawMode, intensity: Float(intensity), texture: drawTexture)
         }
     }
 
     func selectDrawTexture(_ texture: DrawTexture) {
         drawTexture = texture
         if !isPausedForCall && !isPausedForLowPower && !isRingtoneSyncActive {
-            hapticEngine.playDrawConfirmation(enabled: true, intensity: Float(intensity), texture: texture)
+            vibeEngine.playDrawConfirmation(enabled: true, intensity: Float(intensity), texture: texture)
         }
     }
 
     func toggleAppFocus() {
         appFocusEnabled.toggle()
         if !isPausedForCall && !isPausedForLowPower && !isRingtoneSyncActive {
-            hapticEngine.playAppFocusConfirmation(enabled: appFocusEnabled, intensity: Float(intensity))
+            vibeEngine.playAppFocusConfirmation(enabled: appFocusEnabled, intensity: Float(intensity))
         }
     }
 
     func selectAppFocusTarget(_ target: AppFocusTarget) {
         appFocusTarget = target
         if !isPausedForCall && !isPausedForLowPower && !isRingtoneSyncActive {
-            hapticEngine.playAppFocusConfirmation(enabled: true, intensity: Float(intensity))
+            vibeEngine.playAppFocusConfirmation(enabled: true, intensity: Float(intensity))
         }
     }
 
-    func triggerMacHapticsPreview() {
+    func triggerMacHapticsPreview(kind: MacHapticKind = .sliderPreview) {
         guard !isPausedForCall && !isPausedForLowPower && !isRingtoneSyncActive else { return }
-        hapticEngine.playMacHaptic(.spaceSwipe, intensity: Float(intensity))
+        vibeEngine.playMacHaptic(kind, intensity: Float(macHapticsIntensity))
     }
 
     func selectPreset(_ newPreset: FeelPreset) {
@@ -1060,11 +1384,48 @@ final class VibeController: ObservableObject {
             savePerAppPreset(newPreset, for: appFocusTarget, activeLabel: appFocusSnapshot.activeAppLabel)
         }
         if !isDrawMode && !isPausedByAutomation && !isRingtoneSyncActive {
-            hapticEngine.playMicroConfirmation(preset: newPreset, intensity: Float(intensity))
+            vibeEngine.playMicroConfirmation(preset: newPreset, intensity: Float(intensity))
         }
     }
 
-    // MARK: - Smart Per-App Preset Memory (Zero Extra UI)
+    func checkForUpdates() {
+        guard !updateStatus.isBusy else { return }
+        updateResetTask?.cancel()
+
+        updater.checkAndUpdate(
+            onStatus: { [weak self] status in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.updateStatus = status
+                    switch status {
+                    case .upToDate:
+                        self.vibeEngine.playUpdaterConfirmation(foundUpdate: false)
+                        self.scheduleUpdateStatusReset(afterSeconds: 3.5)
+                    case .downloading:
+                        self.vibeEngine.playUpdaterConfirmation(foundUpdate: true)
+                    case .failed:
+                        self.scheduleUpdateStatusReset(afterSeconds: 4.0)
+                    default:
+                        break
+                    }
+                }
+            },
+            onPrepareForRelaunch: { [weak self] in
+                self?.shutdown()
+            }
+        )
+    }
+
+    private func scheduleUpdateStatusReset(afterSeconds delay: Double) {
+        updateResetTask?.cancel()
+        updateResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, !self.updateStatus.isBusy else { return }
+            self.updateStatus = .idle
+        }
+    }
+
+    // MARK: - Smart Per-App Preset Memory
 
     static func focusPresetKey(for target: AppFocusTarget, activeLabel: String?) -> String {
         switch target {
@@ -1098,18 +1459,17 @@ final class VibeController: ObservableObject {
                 preset = remembered
             }
         } else if key == "youtube" && preset != .cinema {
-            // Sensible first-time Cinema default for YouTube (overridden immediately if user picks another preset)
             preset = .cinema
         }
     }
 
     func retryHardwareAndAudio() {
-        _ = hapticEngine.openMotor()
-        hardwareWarning = hapticEngine.statusMessage
-        if shouldRunMusicSync || isRingtoneSyncActive {
-            activeTapMode = .none
-            reconcileEngineState()
-        }
+        _ = vibeEngine.openMotor()
+        hardwareWarning = vibeEngine.statusMessage
+        _ = vibeLightEngine.probeHardware()
+        keyboardHardwareWarning = vibeLightEngine.statusMessage
+        activeTapMode = .none
+        reconcileEngineState()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -1131,6 +1491,12 @@ final class VibeController: ObservableObject {
         }
     }
 
+    func openMicrophonePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     // MARK: - Event-Driven System Observers (Zero Polling)
 
     private func installSystemObservers() {
@@ -1143,7 +1509,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 let wasPaused = self.isPausedByAutomation
                 self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-                if wasPaused && !self.isPausedByAutomation { self.hapticEngine.triggerVelvetFadeIn() }
+                if wasPaused && !self.isPausedByAutomation { self.vibeEngine.triggerVelvetFadeIn() }
                 self.reconcileEngineState()
             }
         }
@@ -1156,7 +1522,7 @@ final class VibeController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSystemAsleep = true
-                self.hapticEngine.setFourFingerTapEnabled(false)
+                self.vibeEngine.setFourFingerTapEnabled(false)
                 self.syncMacHapticsMonitor()
                 self.reconcileEngineState()
             }
@@ -1170,9 +1536,34 @@ final class VibeController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSystemAsleep = false
-                self.hapticEngine.setFourFingerTapEnabled(self.fourFingerTapEnabled)
+                self.isScreenAsleep = false
+                self.vibeEngine.setFourFingerTapEnabled(self.fourFingerTapEnabled)
                 self.syncMacHapticsMonitor()
-                self.hapticEngine.triggerVelvetFadeIn()
+                self.vibeEngine.triggerVelvetFadeIn()
+                self.reconcileEngineState()
+            }
+        }
+
+        screenSleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScreenAsleep = true
+                self.reconcileEngineState()
+            }
+        }
+
+        screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScreenAsleep = false
                 self.reconcileEngineState()
             }
         }
@@ -1182,7 +1573,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 let wasPaused = self.isPausedByAutomation
                 self.isOnCall = onCall
-                if wasPaused && !self.isPausedByAutomation { self.hapticEngine.triggerVelvetFadeIn() }
+                if wasPaused && !self.isPausedByAutomation { self.vibeEngine.triggerVelvetFadeIn() }
                 self.reconcileEngineState()
             }
         }
@@ -1192,7 +1583,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 let wasPaused = self.isPausedByAutomation
                 self.isHeadphonesConnected = connected
-                if wasPaused && !self.isPausedByAutomation { self.hapticEngine.triggerVelvetFadeIn() }
+                if wasPaused && !self.isPausedByAutomation { self.vibeEngine.triggerVelvetFadeIn() }
                 self.reconcileEngineState()
             }
         }
@@ -1202,7 +1593,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 self.ringingProcessID = ringingID
                 if ringingID == nil && self.isEnabled {
-                    self.hapticEngine.triggerVelvetFadeIn()
+                    self.vibeEngine.triggerVelvetFadeIn()
                 }
                 self.reconcileEngineState()
             }
@@ -1231,11 +1622,30 @@ final class VibeController: ObservableObject {
                       !self.isSystemAsleep,
                       !self.isDrawMode,
                       !self.isRingtoneSyncActive else { return }
-                self.hapticEngine.playMacHaptic(kind, intensity: Float(self.intensity))
+                self.vibeEngine.playMacHaptic(kind, intensity: Float(self.macHapticsIntensity))
             }
         }
 
-        hapticEngine.onFourFingerTap = { [weak self] in
+        let mirrorsRef = self.mirrors
+        vibeEngine.onMacHapticPulse = { [weak self] pulseLevel, _, badge in
+            guard mirrorsRef.isPopoverOpen() else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.macHapticsMeterLevel = max(0.14, min(1.0, pulseLevel))
+                self.macHapticsLastBadge = badge
+                self.macHapticsDecayTask?.cancel()
+                self.macHapticsDecayTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.macHapticsMeterLevel = 0
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    guard !Task.isCancelled else { return }
+                    self.macHapticsLastBadge = ""
+                }
+            }
+        }
+
+        vibeEngine.onFourFingerTap = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleFourFingerTapToggle()
             }
@@ -1251,7 +1661,7 @@ final class VibeController: ObservableObject {
     }
 
     private func syncAppFocusMonitor() {
-        let shouldMonitor = appFocusEnabled && shouldRunMusicSync
+        let shouldMonitor = !liveMicEnabled && appFocusEnabled && shouldRunMusicSync
         if shouldMonitor && !appFocusMonitorRunning {
             appFocusMonitorRunning = true
             appFocusMonitor.start(target: appFocusTarget)
@@ -1263,7 +1673,8 @@ final class VibeController: ObservableObject {
     }
 
     private func syncCallMonitor() {
-        if pauseOnCall {
+        let needCallWatch = (pauseOnCall || kbPauseOnCall) && !liveMicEnabled
+        if needCallWatch {
             callMonitor.start()
         } else {
             callMonitor.stop()
@@ -1295,6 +1706,8 @@ final class VibeController: ObservableObject {
             audioAnalyzer.configure(vocalEnabled: false, cinemaEnabled: false, ringtoneMode: true, visualMode: .ringtone)
             return
         }
+        let needVocal = (shouldRunMusicSync && preset.needsVocalDSP) || (shouldRunKeyboardAudio && keyboardLightMode.needsVocalDSP)
+        let needCinema = shouldRunMusicSync && preset.needsCinemaDSP
         let mode: DSPVisualMode
         switch preset {
         case .lyrics:   mode = .lyrics
@@ -1303,258 +1716,344 @@ final class VibeController: ObservableObject {
         default:        mode = .bass
         }
         audioAnalyzer.configure(
-            vocalEnabled: preset.needsVocalDSP,
-            cinemaEnabled: preset.needsCinemaDSP,
+            vocalEnabled: needVocal,
+            cinemaEnabled: needCinema,
             ringtoneMode: false,
             visualMode: mode
         )
     }
 
-    // MARK: - Unified Engine Reconciliation
+    // MARK: - Unified Dual-Engine Reconciliation (Single Audio Tap Shared Cleanly)
 
     private func updateEngineParams() {
-        let allowAudio = shouldRunMusicSync
-        let ringActive = isRingtoneSyncActive
         let currentInt = Float(intensity)
-        let currentPre = preset
-
-        os_unfair_lock_lock(&paramLock)
-        mirrorAudioHapticsAllowed = allowAudio
-        mirrorRingtoneActive = ringActive
-        mirrorIntensity = currentInt
-        mirrorPreset = currentPre
-        os_unfair_lock_unlock(&paramLock)
-
-        hapticEngine.setDrawIntensity(currentInt)
+        mirrors.updateParams(
+            audioHapticsAllowed: shouldRunMusicSync,
+            keyboardAudioAllowed: shouldRunKeyboardAudio,
+            ringtoneActive: isRingtoneSyncActive,
+            intensity: currentInt,
+            preset: preset,
+            kbBrightness: Float(keyboardBrightness),
+            kbMode: keyboardLightMode,
+            kbSoftBase: keyboardKeepSoftBase
+        )
+        vibeEngine.setDrawIntensity(currentInt)
     }
 
     private func reconcileEngineState() {
-        updateEngineParams()
-        syncAppFocusMonitor()
-
-        // Priority 1: Incoming Call Ringtone Vibration Sync (targeted process tap)
-        if isRingtoneSyncActive, let ringPID = ringingProcessID {
-            if drawRunning {
-                hapticEngine.stopDrawMode()
-                drawRunning = false
-                activeDrawFingers = 0
-            }
-            if !hapticEngine.isAvailable {
-                _ = hapticEngine.openMotor()
-                hardwareWarning = hapticEngine.statusMessage
-            }
-            let targetMode = ActiveTapMode.ringtone(ringPID)
-            if activeTapMode != targetMode {
-                hapticEngine.resetEnvelopes()
-                syncAnalyzerConfig()
-                audioAnalyzer.start(targetProcessIDs: [ringPID], tapLabel: "VibePAD Ringtone Tap")
-                activeTapMode = targetMode
-            }
-            return
-        }
-
-        // Priority 2: Multi-Finger 2-Texture Draw Mode
-        if shouldRunDrawMode {
+        // Never activate audio capture before first-time setup finishes
+        guard hasCompletedFirstTimeSetup else {
             if activeTapMode != .none {
                 audioAnalyzer.stop()
                 activeTapMode = .none
             }
-            if !hapticEngine.isAvailable {
-                _ = hapticEngine.openMotor()
-                hardwareWarning = hapticEngine.statusMessage
+            if calmBreathRunning {
+                vibeLightEngine.releaseAndRestore(animated: false)
+                calmBreathRunning = false
+            }
+            return
+        }
+
+        updateEngineParams()
+        syncAnalyzerConfig()
+        syncAppFocusMonitor()
+
+        // 1. Reconcile VibeLightEngine ownership & Calm Breath mode
+        if shouldRunCalmBreath {
+            if !calmBreathRunning {
+                vibeLightEngine.startCalmBreathLoop(
+                    ceiling: Float(keyboardBrightness),
+                    keepSoftBaseGlow: keyboardKeepSoftBase
+                )
+                calmBreathRunning = true
+            }
+        } else {
+            let wasCalmBreath = calmBreathRunning
+            if calmBreathRunning {
+                vibeLightEngine.stopCalmBreathLoop()
+                calmBreathRunning = false
+            }
+            if shouldRunKeyboardAudio {
+                vibeLightEngine.beginOwnershipIfNeeded()
+                if wasCalmBreath {
+                    vibeLightEngine.settleToUserBrightness()
+                    keyboardLiveLevel = Float(keyboardBrightness)
+                }
+            } else {
+                vibeLightEngine.releaseAndRestore(animated: true)
+                keyboardLiveLevel = Float(keyboardBrightness)
+                keyboardDropBloom = 0
+            }
+        }
+
+        // 2. Reconcile Draw Mode (can coexist cleanly with Keyboard Calm Breath or Keyboard Audio!)
+        if shouldRunDrawMode {
+            if !vibeEngine.isAvailable {
+                _ = vibeEngine.openMotor()
+                hardwareWarning = vibeEngine.statusMessage
             }
             if !drawRunning {
-                hapticEngine.resetEnvelopes()
-                hapticEngine.startDrawMode(intensity: Float(intensity), texture: drawTexture)
+                vibeEngine.resetEnvelopes()
+                vibeEngine.startDrawMode(intensity: Float(intensity), texture: drawTexture)
                 drawRunning = true
             }
-            liveLevel = 0
-            liveHz = 0
-            beatFlash = 0
-            isDucked = false
-            spectrumBars = Array(repeating: 0, count: 21)
-            onMenuBarPulse?(0, true, false)
-            return
         } else if drawRunning {
-            hapticEngine.stopDrawMode()
+            vibeEngine.stopDrawMode()
             drawRunning = false
             activeDrawFingers = 0
         }
 
-        // Priority 3: Music-Sync Mode (App Focus Process Mixdown OR Global System Audio Tap)
-        if shouldRunMusicSync {
-            if appFocusEnabled {
+        // 3. Reconcile Single Shared AudioAnalyzer Stream (Ringtone > Live Mic > App Focus > System Audio)
+        let targetTap: ActiveTapMode
+        let tapLabel: String
+
+        if isRingtoneSyncActive, let ringPID = ringingProcessID {
+            if !vibeEngine.isAvailable {
+                _ = vibeEngine.openMotor()
+                hardwareWarning = vibeEngine.statusMessage
+            }
+            targetTap = .ringtone(ringPID)
+            tapLabel = "VibePAD Ringtone Tap"
+        } else if liveMicEnabled && (shouldRunMusicSync || shouldRunKeyboardAudio) {
+            if shouldRunMusicSync && !vibeEngine.isAvailable {
+                _ = vibeEngine.openMotor()
+                hardwareWarning = vibeEngine.statusMessage
+            }
+            targetTap = .liveMic
+            tapLabel = "VibePAD Live Mic"
+        } else if shouldRunMusicSync || shouldRunKeyboardAudio {
+            if shouldRunMusicSync && !vibeEngine.isAvailable {
+                _ = vibeEngine.openMotor()
+                hardwareWarning = vibeEngine.statusMessage
+            }
+            if shouldRunMusicSync && appFocusEnabled {
                 let ids = appFocusSnapshot.processIDs
                 if ids.isEmpty {
-                    // Focused app is not outputting audio -> tear down audio tap completely (0.0% CPU!)
-                    if activeTapMode != .none {
-                        audioAnalyzer.stop()
-                        activeTapMode = .none
+                    // Focused app isn't playing: if keyboard lighting ALSO isn't running solo, stop tap for 0% CPU!
+                    if shouldRunKeyboardAudio {
+                        targetTap = .musicGlobal
+                        tapLabel = "VibePAD Keyboard Audio Tap"
+                    } else {
+                        targetTap = .none
+                        tapLabel = ""
                     }
-                    hapticEngine.resetEnvelopes()
+                } else {
+                    targetTap = .appFocus(ids)
+                    let appLabel = appFocusSnapshot.activeAppLabel ?? appFocusTarget.title
+                    tapLabel = "VibePAD Focus (\(appLabel))"
+                }
+            } else {
+                targetTap = .musicGlobal
+                tapLabel = "VibePAD System Audio Tap"
+            }
+        } else {
+            targetTap = .none
+            tapLabel = ""
+        }
+
+        if targetTap != activeTapMode {
+            switch targetTap {
+            case .none:
+                audioAnalyzer.stop()
+                vibeEngine.resetEnvelopes()
+                isCalibratingMic = false
+                if !drawRunning {
                     liveLevel = 0
                     liveHz = 0
                     isDucked = false
                     beatFlash = 0
+                    dropBloomFlash = 0
+                    clapFlash = 0
                     spectrumBars = Array(repeating: 0, count: 21)
-                    onMenuBarPulse?(0, true, true)
-                } else {
-                    if !hapticEngine.isAvailable {
-                        _ = hapticEngine.openMotor()
-                        hardwareWarning = hapticEngine.statusMessage
-                    }
-                    let targetMode = ActiveTapMode.appFocus(ids)
-                    if activeTapMode != targetMode {
-                        syncAnalyzerConfig()
-                        hapticEngine.triggerVelvetFadeIn()
-                        let label = appFocusSnapshot.activeAppLabel ?? appFocusTarget.title
-                        audioAnalyzer.start(targetProcessIDs: ids, tapLabel: "VibePAD Focus (\(label))")
-                        activeTapMode = targetMode
-                    }
                 }
-            } else {
-                if !hapticEngine.isAvailable {
-                    _ = hapticEngine.openMotor()
-                    hardwareWarning = hapticEngine.statusMessage
-                }
-                if activeTapMode != .musicGlobal {
-                    syncAnalyzerConfig()
-                    hapticEngine.triggerVelvetFadeIn()
-                    audioAnalyzer.start(targetProcessIDs: nil, tapLabel: "VibePAD System Audio Tap")
-                    activeTapMode = .musicGlobal
-                }
+
+            case .liveMic:
+                syncAnalyzerConfig()
+                vibeEngine.triggerVelvetFadeIn()
+                isCalibratingMic = true
+                audioAnalyzer.startLiveMic()
+
+            case .ringtone(let pid):
+                vibeEngine.resetEnvelopes()
+                syncAnalyzerConfig()
+                isCalibratingMic = false
+                audioAnalyzer.start(targetProcessIDs: [pid], tapLabel: tapLabel)
+
+            case .appFocus(let ids):
+                syncAnalyzerConfig()
+                vibeEngine.triggerVelvetFadeIn()
+                isCalibratingMic = false
+                audioAnalyzer.start(targetProcessIDs: ids, tapLabel: tapLabel)
+
+            case .musicGlobal:
+                syncAnalyzerConfig()
+                vibeEngine.triggerVelvetFadeIn()
+                isCalibratingMic = false
+                audioAnalyzer.start(targetProcessIDs: nil, tapLabel: tapLabel)
             }
-        } else {
-            if activeTapMode != .none {
-                audioAnalyzer.stop()
-                activeTapMode = .none
-            }
-            hapticEngine.resetEnvelopes()
-            liveLevel = 0
-            liveHz = 0
-            isDucked = false
-            beatFlash = 0
-            spectrumBars = Array(repeating: 0, count: 21)
-            let pausedVisual = isEnabled && isPausedByAutomation
-            onMenuBarPulse?(0, isEnabled, pausedVisual)
+            activeTapMode = targetTap
+        }
+
+        // 4. Refresh menu bar visual state when idle/paused or running non-audio Draw/Calm Breath
+        if targetTap == .none && !drawRunning && !calmBreathRunning {
+            let pausedVis = (isEnabled && isPausedByAutomation) || (keyboardLightEnabled && isKeyboardPausedByAutomation) || isWaitingForFocusedApp
+            onMenuBarPulse?(0, anyEngineEnabled, pausedVis)
+        } else if targetTap == .none && (drawRunning || calmBreathRunning) {
+            onMenuBarPulse?(0, true, false)
         }
     }
 
-    // MARK: - Pipeline Wiring
+    // MARK: - Single-Pass Dual-Engine Pipeline Wiring
 
     private func wirePipeline() {
         audioAnalyzer.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.captureState = state
-                guard self.shouldRunMusicSync || self.isRingtoneSyncActive else { return }
                 switch state {
                 case .sleeping, .stopped, .error:
-                    self.hapticEngine.stopPitchSyncVocalLoop()
-                    self.liveLevel = 0
-                    self.liveHz = 0
-                    self.beatFlash = 0
-                    self.spectrumBars = Array(repeating: 0, count: 21)
-                    self.onMenuBarPulse?(0, true, state == .sleeping)
+                    self.vibeEngine.stopPitchSyncVocalLoop()
+                    self.isCalibratingMic = false
+                    if !self.drawRunning {
+                        self.liveLevel = 0
+                        self.liveHz = 0
+                        self.beatFlash = 0
+                        self.dropBloomFlash = 0
+                        self.clapFlash = 0
+                        self.spectrumBars = Array(repeating: 0, count: 21)
+                    }
+                    if self.shouldRunKeyboardAudio {
+                        self.vibeLightEngine.settleToUserBrightness()
+                        self.keyboardLiveLevel = Float(self.keyboardBrightness)
+                        self.keyboardDropBloom = 0
+                    }
+                    if !self.drawRunning && !self.calmBreathRunning {
+                        self.onMenuBarPulse?(0, self.anyEngineEnabled, state == .sleeping)
+                    }
                 case .active:
                     if !self.isRingtoneSyncActive {
-                        self.hapticEngine.triggerVelvetFadeIn()
+                        self.vibeEngine.triggerVelvetFadeIn()
                     }
                     self.onMenuBarPulse?(0, true, false)
                 }
             }
         }
 
+        let mirrors = self.mirrors
+        let vibeEng = self.vibeEngine
+        let lightEng = self.vibeLightEngine
+
         audioAnalyzer.onTactileFrame = { [weak self] frame in
-            guard let self else { return }
+            let snap = mirrors.snapshot()
+            let ringActive    = snap.ringtoneActive
+            let allowTrackpad = snap.audioHapticsAllowed
+            let allowKbLight  = snap.keyboardAudioAllowed
+            let userIntensity = snap.intensity
+            let currentPreset = snap.preset
+            let kbBrightness  = snap.kbBrightness
+            let kbMode        = snap.kbMode
+            let kbSoftBase    = snap.kbSoftBase
+            let popoverOpen   = snap.popoverOpen
 
-            os_unfair_lock_lock(&self.paramLock)
-            let ringActive    = self.mirrorRingtoneActive
-            let allowed       = self.mirrorAudioHapticsAllowed
-            let userIntensity = self.mirrorIntensity
-            let currentPreset = self.mirrorPreset
-            let popoverOpen   = self.mirrorPopoverOpen
-            os_unfair_lock_unlock(&self.paramLock)
+            // 1. Drive VibeLightEngine FIRST (~0.0002 ms XPC) so keyboard lighting launches
+            //    with zero jitter right as Force Touch SPI actuation begins!
+            if allowKbLight {
+                lightEng.processAudioTick(
+                    frame: frame,
+                    mode: kbMode,
+                    ceiling: kbBrightness,
+                    keepSoftBaseGlow: kbSoftBase,
+                    dt: 0.010
+                )
+            }
 
+            // 2. Drive VibeEngine (Trackpad Force Touch actuation)
             if ringActive {
-                self.hapticEngine.processRingtoneTick(frame: frame, userIntensity: userIntensity, dt: 0.010)
-            } else if allowed {
-                self.hapticEngine.processTick(
+                vibeEng.processRingtoneTick(frame: frame, userIntensity: userIntensity, dt: 0.010)
+            } else if allowTrackpad {
+                vibeEng.processTick(
                     frame: frame,
                     preset: currentPreset,
                     userIntensity: userIntensity,
                     dt: 0.010
                 )
-            } else {
-                return
             }
 
-            let telemetry = self.hapticEngine.liveTelemetry
+            guard ringActive || allowTrackpad || allowKbLight else { return }
+
+            let trackTelemetry = (ringActive || allowTrackpad) ? vibeEng.liveTelemetry : (hz: 0.0, level: Float(0), ducked: false, dropBloom: Float(0))
+            let kbTelemetry = allowKbLight ? lightEng.liveTelemetry : (level: Float(0), dropBloom: Float(0))
             let now = CACurrentMediaTime()
 
-            let isSilentOrZero = frame.isSilent || telemetry.level < 0.015
-            var pushMenuBar = false
-            var pushUI = false
+            let cap = ringActive ? Float(0.86) : max(0.25, currentPreset.maxStrengthCap)
+            let trackMeter = min(1.0, trackTelemetry.level / cap)
+            let kbMeter = kbBrightness > 0.01 ? min(1.0, kbTelemetry.level / max(0.05, kbBrightness)) : 0
+            let combinedPulse = max(trackMeter, kbMeter * 0.85)
+            let isSilentOrZero = frame.isSilent || combinedPulse < 0.015
 
-            os_unfair_lock_lock(&self.paramLock)
-            if (now - self.lastMenuBarPushTime) >= 0.040 {
-                // Skip redundant zero-energy main-thread dispatches once the menu bar icon has settled
-                if !(isSilentOrZero && self.lastMenuBarWasSilent) {
-                    pushMenuBar = true
-                    self.lastMenuBarPushTime = now
-                    self.lastMenuBarWasSilent = isSilentOrZero
-                }
-            }
-            if popoverOpen && (now - self.lastUIPushTime) >= 0.022 {
-                pushUI = true
-                self.lastUIPushTime = now
-            }
-            os_unfair_lock_unlock(&self.paramLock)
+            let throttle = mirrors.shouldPushThrottle(now: now, isSilentOrZero: isSilentOrZero, popoverOpen: popoverOpen)
 
-            if pushUI || pushMenuBar {
-                let cap = ringActive ? Float(0.86) : max(0.25, currentPreset.maxStrengthCap)
-                let normalizedMeter = min(1.0, telemetry.level / cap)
+            if throttle.pushUI || throttle.pushMenuBar {
                 let onsetPeak: Float
                 if ringActive {
                     onsetPeak = frame.ringtoneOnset
                 } else {
                     switch currentPreset {
-                    case .lyrics:
-                        onsetPeak = max(frame.syllableOnset, frame.consonantEnergy * 0.45)
-                    case .fullSong:
-                        onsetPeak = max(frame.kickOnset, frame.syllableOnset * 0.85)
-                    case .cinema:
-                        onsetPeak = max(frame.cinemaImpact, frame.cinemaLFE * 0.72)
-                    case .rhythmBass:
-                        onsetPeak = max(frame.kickOnset, frame.rhythmOnset * 0.80)
-                    case .bassOnly, .subtle:
-                        onsetPeak = frame.kickOnset
+                    case .lyrics:     onsetPeak = max(frame.syllableOnset, frame.consonantEnergy * 0.45)
+                    case .fullSong:   onsetPeak = max(frame.kickOnset, frame.syllableOnset * 0.85)
+                    case .cinema:     onsetPeak = max(frame.cinemaImpact, frame.cinemaLFE * 0.72)
+                    case .rhythmBass: onsetPeak = max(frame.kickOnset, frame.rhythmOnset * 0.80)
+                    case .bassOnly, .subtle: onsetPeak = frame.kickOnset
                     }
                 }
+                let clapNow = frame.clapOnset
+                let calibratingNow = frame.isCalibratingMic
+                let pushUI = throttle.pushUI
+                let pushMenuBar = throttle.pushMenuBar
 
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.shouldRunMusicSync || self.isRingtoneSyncActive else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
                     if pushUI {
-                        self.liveLevel = normalizedMeter
-                        self.liveHz = telemetry.hz
-                        self.isDucked = telemetry.ducked
-                        self.spectrumBars = frame.spectrum
-                        self.beatFlash = max(self.beatFlash * 0.76, onsetPeak)
+                        self.isCalibratingMic = calibratingNow
+                        if allowTrackpad || ringActive {
+                            self.liveLevel = trackMeter
+                            self.liveHz = trackTelemetry.hz
+                            self.isDucked = trackTelemetry.ducked
+                            self.spectrumBars = frame.spectrum
+                            self.beatFlash = max(self.beatFlash * 0.76, max(onsetPeak, clapNow))
+                            self.dropBloomFlash = max(self.dropBloomFlash * 0.86, trackTelemetry.dropBloom)
+                            self.clapFlash = max(self.clapFlash * 0.72, clapNow)
+                        }
+                        if allowKbLight {
+                            self.keyboardLiveLevel = kbTelemetry.level
+                            self.keyboardDropBloom = kbTelemetry.dropBloom
+                        }
                     }
                     if pushMenuBar {
-                        self.onMenuBarPulse?(normalizedMeter, true, frame.isSilent)
+                        self.onMenuBarPulse?(combinedPulse, true, frame.isSilent)
                     }
                 }
             }
         }
 
-        hapticEngine.onDrawTelemetry = { [weak self] draw in
-            guard let self else { return }
-            os_unfair_lock_lock(&self.paramLock)
-            let popoverOpen = self.mirrorPopoverOpen
-            os_unfair_lock_unlock(&self.paramLock)
+        vibeLightEngine.onExternalBrightnessChange = { [weak self] newHwBrightness in
+            Task { @MainActor [weak self] in
+                self?.applyExternalKeyboardBrightness(newHwBrightness)
+            }
+        }
 
-            DispatchQueue.main.async { [weak self] in
+        vibeLightEngine.onCalmBreathTelemetry = { [weak self] level in
+            guard mirrors.isPopoverOpen() else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.shouldRunCalmBreath else { return }
+                self.keyboardLiveLevel = level
+                self.keyboardDropBloom = 0
+            }
+        }
+
+        vibeEngine.onDrawTelemetry = { [weak self] draw in
+            let popoverOpen = mirrors.isPopoverOpen()
+            Task { @MainActor [weak self] in
                 guard let self, self.shouldRunDrawMode else { return }
                 self.onMenuBarPulse?(draw.outputLevel, true, false)
                 if popoverOpen {
@@ -1568,9 +2067,9 @@ final class VibeController: ObservableObject {
         }
     }
 
-    // MARK: - Status Readout
+    // MARK: - Section Status Readouts
 
-    var statusLabel: String {
+    var trackpadStatusLabel: String {
         if hardwareWarning != nil { return "NO MOTOR" }
         if isRingtoneSyncActive {
             if liveHz >= 55 && liveLevel > 0.02 { return "RING · \(Int(liveHz.rounded())) HZ" }
@@ -1587,7 +2086,17 @@ final class VibeController: ObservableObject {
         if !isEnabled { return "OFF" }
         if isPausedForNoHeadphones { return "SPEAKERS" }
         if isWaitingForFocusedApp { return "WAIT · \(appFocusTarget.shortBadge)" }
-        let focusPrefix = appFocusEnabled ? "\(appFocusSnapshot.activeAppLabel ?? appFocusTarget.shortBadge) · " : ""
+        if liveMicEnabled && isCalibratingMic { return "CALIBRATING" }
+
+        let prefix: String
+        if liveMicEnabled {
+            prefix = clapFlash > 0.35 ? "CLAP · " : "MIC · "
+        } else if appFocusEnabled {
+            prefix = "\(appFocusSnapshot.activeAppLabel ?? appFocusTarget.shortBadge) · "
+        } else {
+            prefix = ""
+        }
+
         switch captureState {
         case .stopped:  return "READY"
         case .sleeping: return "SLEEP"
@@ -1596,14 +2105,38 @@ final class VibeController: ObservableObject {
             if isDucked { return "DUCKED" }
             if liveHz >= 55 && liveLevel > 0.02 {
                 if liveHz >= 1000 {
-                    return String(format: "\(focusPrefix)%.1f KHZ", liveHz / 1000.0)
+                    return String(format: "\(prefix)%.1f KHZ", liveHz / 1000.0)
                 }
-                return "\(focusPrefix)\(Int(liveHz.rounded())) HZ"
+                return "\(prefix)\(Int(liveHz.rounded())) HZ"
             }
+            if liveMicEnabled { return "LIVE MIC" }
             if appFocusEnabled {
                 return "\(appFocusSnapshot.activeAppLabel ?? appFocusTarget.shortBadge)"
             }
             return preset == .lyrics ? "VOCAL WAIT" : "LISTENING"
+        }
+    }
+
+    var keyboardStatusLabel: String {
+        if keyboardHardwareWarning != nil { return "NO BACKLIGHT" }
+        let macPct = Int((keyboardBrightness * 100).rounded())
+        if !keyboardLightEnabled { return "MAC · \(macPct)%" }
+        if isKeyboardPausedForCall { return "ON CALL" }
+        if isKeyboardPausedForLowPower { return "LOW POWER" }
+        if isScreenAsleep || isSystemAsleep { return "SLEEP" }
+        if !keyboardLightMode.needsAudioCapture {
+            return "BREATH · \(Int((keyboardLiveLevel * 100).rounded()))%"
+        }
+        if liveMicEnabled && isCalibratingMic { return "CALIBRATING" }
+        switch captureState {
+        case .stopped:  return "READY · \(macPct)%"
+        case .sleeping: return "READY · \(macPct)%"
+        case .error:    return "PERMISSION"
+        case .active:
+            let pct = Int((keyboardLiveLevel * 100).rounded())
+            if keyboardDropBloom > 0.35 { return "BLOOM · \(pct)%" }
+            if liveMicEnabled { return "MIC · \(pct)%" }
+            return "\(pct)% GLOW"
         }
     }
 }
@@ -1647,6 +2180,8 @@ private struct ThemedToggle: View {
 private struct ThemedSlider: View {
     @Binding var value: Double
     let palette: ThemePalette
+    var compact: Bool = false
+    var onEditingEnded: (() -> Void)? = nil
     @State private var isDragging = false
     @State private var isHovering = false
 
@@ -1654,18 +2189,20 @@ private struct ThemedSlider: View {
         GeometryReader { geo in
             let trackWidth = max(1, geo.size.width)
             let clamped = max(0, min(1, value))
-            let knobSize: CGFloat = isDragging ? 16 : (isHovering ? 15 : 13)
+            let baseKnob: CGFloat = compact ? 11 : 13
+            let knobSize: CGFloat = isDragging ? (baseKnob + 3) : (isHovering ? (baseKnob + 2) : baseKnob)
+            let trackH: CGFloat   = compact ? 4 : 5
             let xPos = CGFloat(clamped) * (trackWidth - knobSize) + knobSize * 0.5
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(palette.surfaceHi)
                     .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
-                    .frame(height: 5)
+                    .frame(height: trackH)
 
                 Capsule()
                     .fill(palette.activeFill)
-                    .frame(width: max(5, xPos), height: 5)
+                    .frame(width: max(trackH, xPos), height: trackH)
 
                 Circle()
                     .fill(palette.theme == .clear && !palette.isDark ? Color(white: 0.12) : Color.white)
@@ -1692,13 +2229,14 @@ private struct ThemedSlider: View {
                     }
                     .onEnded { _ in
                         isDragging = false
+                        onEditingEnded?()
                     }
             )
             .onHover { hovering in
                 isHovering = hovering
             }
         }
-        .frame(height: 22)
+        .frame(height: compact ? 18 : 22)
     }
 }
 
@@ -1727,7 +2265,7 @@ private struct ThemedCheckbox: View {
                     }
                 }
                 Text(label)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 10.8, weight: .medium))
                     .foregroundStyle(isChecked ? palette.textPrimary : palette.textMuted)
             }
             .contentShape(Rectangle())
@@ -1736,7 +2274,6 @@ private struct ThemedCheckbox: View {
     }
 }
 
-/// Three small circular theme buttons: Black & White, Clear, Accent Matching.
 private struct ThemeSwitcherCircles: View {
     @Binding var selectedRaw: String
     let palette: ThemePalette
@@ -1806,14 +2343,14 @@ private struct ModeToggleRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 1.5) {
+            VStack(alignment: .leading, spacing: 1.2) {
                 Text(title)
-                    .font(.system(size: 11.2, weight: .medium))
+                    .font(.system(size: 11.0, weight: .medium))
                     .foregroundStyle(isOn ? palette.textPrimary : palette.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(subtext)
-                    .font(.system(size: 9.0, weight: .regular))
+                    .font(.system(size: 8.8, weight: .regular))
                     .foregroundStyle(palette.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1825,7 +2362,6 @@ private struct ModeToggleRow: View {
     }
 }
 
-/// Compact Draw row with an Apple-style capsule bubble dropdown right beside "Draw" (Regular & Micro-Clicks).
 private struct DrawModeRow: View {
     let isOn: Bool
     let selectedTexture: DrawTexture
@@ -1835,13 +2371,12 @@ private struct DrawModeRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 7) {
                     Text("Draw")
-                        .font(.system(size: 11.2, weight: .medium))
+                        .font(.system(size: 11.0, weight: .medium))
                         .foregroundStyle(isOn ? palette.textPrimary : palette.textMuted)
 
-                    // Compact Apple-style capsule dropdown bubble right beside "Draw"
                     Menu {
                         ForEach(DrawTexture.allCases) { tex in
                             Button {
@@ -1857,22 +2392,16 @@ private struct DrawModeRow: View {
                     } label: {
                         HStack(spacing: 4) {
                             Text(selectedTexture.title)
-                                .font(.system(size: 9.6, weight: .semibold))
+                                .font(.system(size: 9.4, weight: .semibold))
                                 .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 7.5, weight: .semibold))
+                                .font(.system(size: 7.2, weight: .semibold))
                         }
                         .foregroundStyle(isOn ? palette.textPrimary : palette.textMuted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule()
-                                .fill(isOn ? palette.surfaceHi : palette.surface)
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(isOn ? palette.borderHi : palette.border, lineWidth: 0.9)
-                        )
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(isOn ? palette.surfaceHi : palette.surface))
+                        .overlay(Capsule().strokeBorder(isOn ? palette.borderHi : palette.border, lineWidth: 0.9))
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
@@ -1881,7 +2410,7 @@ private struct DrawModeRow: View {
                 }
 
                 Text("Feel your drawings (disables trackpad)")
-                    .font(.system(size: 9.0, weight: .regular))
+                    .font(.system(size: 8.8, weight: .regular))
                     .foregroundStyle(palette.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1893,17 +2422,19 @@ private struct DrawModeRow: View {
     }
 }
 
-/// Compact App Focus row with an Apple-style capsule bubble dropdown right beside "App Focus"
-/// (Playing Now, Apple Music, Spotify, YouTube).
 private struct AppFocusRow: View {
     let isOn: Bool
     let selectedTarget: AppFocusTarget
     let activeAppLabel: String?
+    let dimmed: Bool
     let palette: ThemePalette
     let onSelectTarget: (AppFocusTarget) -> Void
     let onToggle: () -> Void
 
     private var subtextLine: String {
+        if dimmed {
+            return "(Bypassed while Live Mic is active)"
+        }
         if isOn, selectedTarget == .playingNow, let activeAppLabel, !activeAppLabel.isEmpty {
             let pretty: String
             switch activeAppLabel {
@@ -1919,11 +2450,11 @@ private struct AppFocusRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 7) {
                     Text("App Focus")
-                        .font(.system(size: 11.2, weight: .medium))
-                        .foregroundStyle(isOn ? palette.textPrimary : palette.textMuted)
+                        .font(.system(size: 11.0, weight: .medium))
+                        .foregroundStyle(isOn && !dimmed ? palette.textPrimary : palette.textMuted)
 
                     Menu {
                         ForEach(AppFocusTarget.allCases) { option in
@@ -1940,22 +2471,16 @@ private struct AppFocusRow: View {
                     } label: {
                         HStack(spacing: 4) {
                             Text(selectedTarget.title)
-                                .font(.system(size: 9.6, weight: .semibold))
+                                .font(.system(size: 9.4, weight: .semibold))
                                 .lineLimit(1)
                             Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 7.5, weight: .semibold))
+                                .font(.system(size: 7.2, weight: .semibold))
                         }
-                        .foregroundStyle(isOn ? palette.textPrimary : palette.textMuted)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule()
-                                .fill(isOn ? palette.surfaceHi : palette.surface)
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(isOn ? palette.borderHi : palette.border, lineWidth: 0.9)
-                        )
+                        .foregroundStyle(isOn && !dimmed ? palette.textPrimary : palette.textMuted)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(isOn && !dimmed ? palette.surfaceHi : palette.surface))
+                        .overlay(Capsule().strokeBorder(isOn && !dimmed ? palette.borderHi : palette.border, lineWidth: 0.9))
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
@@ -1964,7 +2489,7 @@ private struct AppFocusRow: View {
                 }
 
                 Text(subtextLine)
-                    .font(.system(size: 9.0, weight: .regular))
+                    .font(.system(size: 8.8, weight: .regular))
                     .foregroundStyle(palette.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1973,22 +2498,170 @@ private struct AppFocusRow: View {
 
             ThemedToggle(isOn: isOn, palette: palette, compact: true, onToggle: onToggle)
         }
+        .opacity(dimmed ? 0.50 : 1.0)
     }
 }
 
-// MARK: - Live Tactile Intensity Meter
+/// Dedicated Mac Haptics card with its OWN independent Intensity Slider & Live Pulse Meter!
+private struct MacHapticsDedicatedCard: View {
+    let isOn: Bool
+    @Binding var intensity: Double
+    let meterLevel: Float
+    let lastBadge: String
+    let palette: ThemePalette
+    let onToggle: () -> Void
+    let onPreview: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 1.2) {
+                    Text("Mac Haptics")
+                        .font(.system(size: 11.0, weight: .medium))
+                        .foregroundStyle(isOn ? palette.textPrimary : palette.textMuted)
+                    Text("(Volume, Brightness, Mute, Spaces & App Switch)")
+                        .font(.system(size: 8.6, weight: .regular))
+                        .foregroundStyle(palette.textDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 6)
+
+                ThemedToggle(isOn: isOn, palette: palette, compact: true, onToggle: onToggle)
+            }
+
+            // Separate Mac Haptics Intensity Meter + Dedicated Slider
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("MAC HAPTICS METER")
+                        .font(.system(size: 8.2, weight: .semibold, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(palette.textMuted)
+
+                    if !lastBadge.isEmpty && isOn {
+                        Text(lastBadge)
+                            .font(.system(size: 7.8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.activeInk)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(palette.activeFill))
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
+
+                    Spacer()
+
+                    Text("\(Int((intensity * 100).rounded()))%")
+                        .font(.system(size: 9.8, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(isOn ? palette.textPrimary : palette.textDim)
+                }
+
+                // Segmented 14-bar dedicated Mac Haptics live response meter
+                HStack(spacing: 3) {
+                    ForEach(0..<14, id: \.self) { idx in
+                        let frac = Float(idx + 1) / 14.0
+                        let lit = isOn && meterLevel >= (frac - 0.06)
+                        let baseCap = isOn && Float(intensity) >= (frac - 0.04)
+                        Capsule()
+                            .fill(
+                                lit
+                                    ? palette.activeFill
+                                    : (baseCap ? palette.textPrimary.opacity(0.20) : palette.surfaceHi)
+                            )
+                            .frame(height: lit ? 5.5 : 3.5)
+                            .animation(.easeOut(duration: 0.09), value: lit)
+                    }
+                }
+                .frame(height: 6)
+
+                ThemedSlider(
+                    value: $intensity,
+                    palette: palette,
+                    compact: true,
+                    onEditingEnded: {
+                        if isOn { onPreview() }
+                    }
+                )
+            }
+            .opacity(isOn ? 1.0 : 0.42)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7.5)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(palette.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isOn ? palette.borderHi.opacity(0.85) : palette.border, lineWidth: 0.9)
+        )
+    }
+}
+
+// MARK: - Section Pill Switcher (Trackpad · Keyboard Lighting)
+
+private struct SectionPillSwitcher: View {
+    @Binding var selection: PopoverSection
+    let trackpadActive: Bool
+    let keyboardActive: Bool
+    let palette: ThemePalette
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(PopoverSection.allCases) { sec in
+                let isSelected = (selection == sec)
+                let dotLit = (sec == .trackpad) ? trackpadActive : keyboardActive
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        selection = sec
+                    }
+                } label: {
+                    HStack(spacing: 5.5) {
+                        Image(systemName: sec.systemIcon)
+                            .font(.system(size: 9.8, weight: .semibold))
+                        Text(sec.title)
+                            .font(.system(size: 10.4, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                        Circle()
+                            .fill(
+                                dotLit
+                                    ? (isSelected ? palette.activeInk.opacity(0.85) : palette.activeFill)
+                                    : palette.textDim.opacity(0.32)
+                            )
+                            .frame(width: 4.5, height: 4.5)
+                    }
+                    .foregroundStyle(isSelected ? palette.activeInk : palette.textMuted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5.5)
+                    .padding(.horizontal, 8)
+                    .background(
+                        Capsule()
+                            .fill(isSelected ? palette.activeFill : Color.clear)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Capsule().fill(palette.surface))
+        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.9))
+    }
+}
+
+// MARK: - Live Tactile Intensity Meter (Trackpad)
 
 private struct LiveIntensityMeter: View {
     let bars: [Float]
     let level: Float
     let beatFlash: Float
+    let dropBloomFlash: Float
     let isVisuallyLive: Bool
     let isDrawMode: Bool
     let statusLabel: String
     let palette: ThemePalette
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 7) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(palette.surface)
@@ -1996,7 +2669,7 @@ private struct LiveIntensityMeter: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(
                                 (palette.theme == .accent && isVisuallyLive ? palette.activeFill : palette.textPrimary)
-                                    .opacity(isVisuallyLive ? (0.14 + Double(beatFlash) * 0.30) : 0.08),
+                                    .opacity(isVisuallyLive ? (0.14 + Double(max(beatFlash, dropBloomFlash)) * 0.34) : 0.08),
                                 lineWidth: 1
                             )
                     )
@@ -2012,7 +2685,7 @@ private struct LiveIntensityMeter: View {
                         let centerBias = isDrawMode
                             ? 0.85
                             : (1.0 - abs(Double(idx) - Double(bars.count - 1) / 2.0) / Double(bars.count / 2 + 1))
-                        let height = max(3.0, min(36.0, CGFloat(raw) * CGFloat(21.0 + centerBias * 17.0) + (isVisuallyLive ? 3.5 : 2.5)))
+                        let height = max(3.0, min(34.0, CGFloat(raw) * CGFloat(20.0 + centerBias * 16.0) + (isVisuallyLive ? 3.5 : 2.5)))
                         let opacity = isVisuallyLive ? (0.26 + Double(raw) * 0.74) : 0.14
 
                         Capsule()
@@ -2026,7 +2699,7 @@ private struct LiveIntensityMeter: View {
                 }
                 .padding(.horizontal, 14)
             }
-            .frame(height: 46)
+            .frame(height: 44)
 
             HStack(spacing: 10) {
                 GeometryReader { geo in
@@ -2045,13 +2718,471 @@ private struct LiveIntensityMeter: View {
                 .frame(height: 3)
 
                 Text(statusLabel)
-                    .font(.system(size: 9.2, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(isVisuallyLive && level > 0.02 ? palette.textPrimary : palette.textDim)
                     .frame(minWidth: 78, alignment: .trailing)
             }
         }
+    }
+}
+
+// MARK: - Live Keyboard Glow Visualizer (Keyboard Lighting Section)
+
+private struct LiveKeyboardGlowVisualizer: View {
+    let glowLevel: Float
+    let dropBloom: Float
+    let ceiling: Double
+    let isLive: Bool
+    let statusLabel: String
+    let palette: ThemePalette
+
+    private let rows: [[CGFloat]] = [
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.3],
+        [1.25, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.05],
+        [1.55, 1, 1, 1, 4.1, 1, 1, 1.35]
+    ]
+
+    var body: some View {
+        let normGlow = isLive ? Double(max(0, min(1, glowLevel))) : 0.0
+        let glowColor = (palette.theme == .accent) ? palette.activeFill : palette.textPrimary
+
+        VStack(spacing: 7) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(palette.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                glowColor.opacity(isLive ? (0.14 + normGlow * 0.42 + Double(dropBloom) * 0.16) : 0.08),
+                                lineWidth: 1
+                            )
+                    )
+
+                // Soft under-key ambient bloom aura
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                glowColor.opacity(isLive ? (0.06 + normGlow * 0.28) : 0.0),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: 135
+                        )
+                    )
+                    .padding(4)
+
+                // Minimalist glowing MacBook keyboard silhouette
+                VStack(spacing: 4) {
+                    ForEach(0..<rows.count, id: \.self) { rIdx in
+                        HStack(spacing: 3.5) {
+                            ForEach(0..<rows[rIdx].count, id: \.self) { kIdx in
+                                let weight = rows[rIdx][kIdx]
+                                let centerDist = abs(Double(kIdx) - Double(rows[rIdx].count - 1) * 0.5) / Double(max(1, rows[rIdx].count))
+                                let keyAlpha = isLive
+                                    ? max(0.10, min(0.95, 0.12 + normGlow * (0.86 - centerDist * 0.22)))
+                                    : 0.10
+
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(glowColor.opacity(keyAlpha * 0.35))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                            .strokeBorder(glowColor.opacity(keyAlpha), lineWidth: 0.85)
+                                    )
+                                    .frame(width: 15.5 * weight, height: 10)
+                            }
+                        }
+                    }
+                }
+                .animation(.easeOut(duration: 0.08), value: normGlow)
+            }
+            .frame(height: 56)
+
+            HStack(spacing: 10) {
+                GeometryReader { geo in
+                    let w = geo.size.width
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.surfaceHi)
+                            .frame(height: 3)
+
+                        Capsule()
+                            .fill(palette.activeFill.opacity(isLive ? 0.92 : 0.22))
+                            .frame(width: max(0, w * CGFloat(normGlow)), height: 3)
+                            .animation(.easeOut(duration: 0.08), value: normGlow)
+                    }
+                }
+                .frame(height: 3)
+
+                Text(statusLabel)
+                    .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(isLive && normGlow > 0.02 ? palette.textPrimary : palette.textDim)
+                    .frame(minWidth: 82, alignment: .trailing)
+            }
+        }
+    }
+}
+
+// MARK: - Premium First-Time Setup ONLY Walkthrough
+
+private struct FirstTimeSetupView: View {
+    @ObservedObject var controller: VibeController
+    let palette: ThemePalette
+    @State private var step: Int = 0
+    @State private var samplePulse: Bool = false
+
+    private let totalSteps = 3
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            // Top bar: App Icon + Title + Corner "I'll learn it myself" button
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 8) {
+                    if let iconImg = Bundle.main.image(forResource: "AppIcon") {
+                        Image(nsImage: iconImg)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    VStack(alignment: .leading, spacing: 0.5) {
+                        Text("VibePAD \(kVibePADVersionTag)")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                        Text("First-time setup")
+                            .font(.system(size: 9.4, weight: .regular))
+                            .foregroundStyle(palette.textMuted)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        controller.completeFirstTimeSetup(skipped: true)
+                    }
+                } label: {
+                    Text("I'll learn it myself")
+                        .font(.system(size: 9.4, weight: .medium))
+                        .foregroundStyle(palette.textMuted)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(palette.surface))
+                        .overlay(Capsule().strokeBorder(palette.borderHi.opacity(0.8), lineWidth: 0.9))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Sleek 3-step progress bar
+            HStack(spacing: 5) {
+                ForEach(0..<totalSteps, id: \.self) { idx in
+                    Capsule()
+                        .fill(idx <= step ? palette.activeFill : palette.surfaceHi)
+                        .frame(height: 3)
+                        .animation(.spring(response: 0.26, dampingFraction: 0.82), value: step)
+                }
+            }
+
+            // Step Content Card
+            VStack(alignment: .leading, spacing: 11) {
+                switch step {
+                case 0:
+                    stepAudioPrivacyCard
+                case 1:
+                    stepTrackpadEngineCard
+                default:
+                    stepKeyboardLightCard
+                }
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.borderHi.opacity(0.7), lineWidth: 1)
+            )
+            .animation(.easeInOut(duration: 0.2), value: step)
+
+            // Navigation Footer
+            HStack(spacing: 8) {
+                if step > 0 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            step -= 1
+                        }
+                    } label: {
+                        Text("Back")
+                            .font(.system(size: 10.6, weight: .medium))
+                            .foregroundStyle(palette.textMuted)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6.5)
+                            .background(Capsule().fill(palette.surface))
+                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("Step 1 of 3")
+                        .font(.system(size: 9.4, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.textDim)
+                }
+
+                Spacer()
+
+                if step < totalSteps - 1 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            step += 1
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Continue")
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 9.2, weight: .bold))
+                        }
+                        .font(.system(size: 10.8, weight: .semibold))
+                        .foregroundStyle(palette.activeInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6.5)
+                        .background(Capsule().fill(palette.activeFill))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.24)) {
+                            controller.completeFirstTimeSetup(skipped: false)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("Start VibePAD")
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .font(.system(size: 10.8, weight: .semibold))
+                        .foregroundStyle(palette.activeInk)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 6.5)
+                        .background(Capsule().fill(palette.activeFill))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var stepAudioPrivacyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(palette.activeFill.opacity(0.14))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "waveform.and.magnifyingglass")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Private Local Audio")
+                        .font(.system(size: 12.2, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("Zero drivers · 100% on-device")
+                        .font(.system(size: 9.4, weight: .regular))
+                        .foregroundStyle(palette.textDim)
+                }
+            }
+
+            Text("On first launch, allow System Audio Recording Only when prompted by macOS so VibePAD can analyze playing media locally. No audio is ever recorded or sent anywhere.")
+                .font(.system(size: 10.3, weight: .regular))
+                .lineSpacing(2.2)
+                .foregroundStyle(palette.textPrimary.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    controller.requestFirstLaunchAudioPermission()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: controller.setupAudioPermissionState == .granted ? "checkmark.circle.fill" : "lock.open.fill")
+                            .font(.system(size: 10))
+                        Text(controller.setupAudioPermissionState == .granted ? "Audio Ready" : "Allow System Audio")
+                    }
+                }
+                .buttonStyle(ThemedMiniButtonStyle(
+                    inverted: controller.setupAudioPermissionState != .granted,
+                    palette: palette
+                ))
+
+                if controller.setupAudioPermissionState == .needsPermission {
+                    Button("Open Settings") {
+                        controller.openAudioPrivacySettings()
+                    }
+                    .buttonStyle(ThemedMiniButtonStyle(inverted: false, palette: palette))
+                }
+            }
+        }
+    }
+
+    private var stepTrackpadEngineCard: some View {
+        VStack(alignment: .leading, spacing: 9.5) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(palette.activeFill.opacity(0.14))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "hand.tap.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Feel Sound with VibeEngine")
+                        .font(.system(size: 12.2, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("Force Touch trackpad synthesis")
+                        .font(.system(size: 9.4, weight: .regular))
+                        .foregroundStyle(palette.textDim)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5.5) {
+                featureBullet(icon: "music.note", text: "6 Feel presets including Cinema, Velvet Voice Lyrics & Drop-Bloom")
+                featureBullet(icon: "mic.fill", text: "Live Mic reacts to room sound, voice & claps with auto noise calibration")
+                featureBullet(icon: "slider.horizontal.3", text: "4-mode silent Draw, App Focus & independent Mac Haptics intensity")
+            }
+
+            Button {
+                samplePulse = true
+                controller.playOnboardingFeelSample()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    samplePulse = false
+                }
+            } label: {
+                HStack(spacing: 5.5) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Tap to Feel Sample")
+                }
+            }
+            .buttonStyle(ThemedMiniButtonStyle(inverted: true, palette: palette))
+            .scaleEffect(samplePulse ? 0.96 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: samplePulse)
+        }
+    }
+
+    private var stepKeyboardLightCard: some View {
+        VStack(alignment: .leading, spacing: 9.5) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(palette.activeFill.opacity(0.14))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "keyboard.fill")
+                        .font(.system(size: 12.2, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("See Sound with VibeLightEngine")
+                        .font(.system(size: 12.2, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("Perceptual MacBook keyboard lighting")
+                        .font(.system(size: 9.4, weight: .regular))
+                        .foregroundStyle(palette.textDim)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5.5) {
+                featureBullet(icon: "sun.max.fill", text: "Music Glow, Beat Pulse, Vocal Glow & zero-audio Calm Breath")
+                featureBullet(icon: "bolt.shield.fill", text: "Runs solo or synced with Trackpad off one shared 100 Hz DSP pass")
+                featureBullet(icon: "arrow.uturn.backward.circle", text: "Zero-wear hardware fades & exact original brightness restoration")
+            }
+
+            if controller.keyboardHardwareWarning == nil {
+                Button {
+                    controller.playOnboardingGlowPreview()
+                } label: {
+                    HStack(spacing: 5.5) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("Preview Keyboard Glow")
+                    }
+                }
+                .buttonStyle(ThemedMiniButtonStyle(inverted: false, palette: palette))
+            }
+        }
+    }
+
+    private func featureBullet(icon: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 9.2, weight: .semibold))
+                .foregroundStyle(palette.textMuted)
+                .frame(width: 13, alignment: .center)
+                .padding(.top, 1.5)
+            Text(text)
+                .font(.system(size: 9.8, weight: .regular))
+                .foregroundStyle(palette.textPrimary.opacity(0.84))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - Bottom-Right GitHub One-Click Updater Circle
+
+private struct UpdaterCornerControl: View {
+    let status: UpdateStatus
+    let palette: ThemePalette
+    let onCheck: () -> Void
+    @State private var spinAngle: Double = 0
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let text = status.shortText {
+                Text(text)
+                    .font(.system(size: 8.3, weight: .medium, design: .monospaced))
+                    .foregroundStyle(status == .upToDate ? palette.textPrimary : palette.textMuted)
+                    .lineLimit(1)
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+            }
+
+            Button(action: onCheck) {
+                ZStack {
+                    Circle()
+                        .fill(palette.surface)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(status.isBusy ? palette.activeFill : palette.borderHi, lineWidth: 0.9)
+                        )
+                        .frame(width: 19, height: 19)
+
+                    Image(systemName: status == .upToDate ? "checkmark" : "arrow.clockwise")
+                        .font(.system(size: 8.6, weight: .semibold))
+                        .foregroundStyle(status.isBusy || status == .upToDate ? palette.textPrimary : palette.textMuted)
+                        .rotationEffect(.degrees(status.isBusy ? spinAngle : 0))
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(status.isBusy)
+            .help("Check GitHub for VibePAD updates")
+            .onChange(of: status.isBusy) { _, busy in
+                if busy {
+                    spinAngle = 0
+                    withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                        spinAngle = 360
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        spinAngle = 0
+                    }
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: status)
     }
 }
 
@@ -2088,288 +3219,49 @@ private struct VibePopoverView: View {
     }
 
     private var captureErrorMessage: String? {
-        if !controller.isDrawMode && !controller.isPausedByAutomation,
-           case .error(let msg) = controller.captureState {
+        if case .error(let msg) = controller.captureState {
             return msg
         }
         return nil
     }
 
-    private var isVisuallyLive: Bool {
+    private var isMicPermissionError: Bool {
+        captureErrorMessage?.lowercased().contains("microphone") == true
+    }
+
+    private var isTrackpadVisuallyLive: Bool {
         if controller.isRingtoneSyncActive { return true }
         if controller.isPausedForCall || controller.isPausedForLowPower { return false }
         if controller.isDrawMode { return true }
         return controller.isEnabled && !controller.isPausedForNoHeadphones && !controller.isWaitingForFocusedApp && !isSleeping
     }
 
+    private var isKeyboardVisuallyLive: Bool {
+        guard controller.keyboardHardwareWarning == nil else { return false }
+        if !controller.keyboardLightEnabled {
+            return controller.keyboardBrightness > 0.01
+        }
+        if controller.isKeyboardPausedByAutomation { return false }
+        if !controller.keyboardLightMode.needsAudioCapture { return true }
+        if case .error = controller.captureState { return false }
+        return true
+    }
+
     private let topRowPresets: [FeelPreset] = [.bassOnly, .rhythmBass, .cinema]
     private let bottomRowPresets: [FeelPreset] = [.lyrics, .fullSong, .subtle]
+    private let topRowLights: [KeyboardLightMode] = [.musicGlow, .beatPulse]
+    private let bottomRowLights: [KeyboardLightMode] = [.vocalGlow, .calmBreath]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            // 1. Header: Brand + Tagline + 3 Theme Circles + Power Switch
-            HStack(alignment: .center, spacing: 8) {
-                HStack(spacing: 8) {
-                    statusDot
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("VibePAD")
-                            .font(.system(size: 14, weight: .semibold))
-                            .tracking(0.35)
-                            .foregroundStyle(palette.textPrimary)
-                        Text("acoustics you can feel")
-                            .font(.system(size: 10, weight: .regular))
-                            .foregroundStyle(palette.textMuted)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                ThemeSwitcherCircles(selectedRaw: $themeRaw, palette: palette)
-
-                ThemedToggle(
-                    isOn: controller.isDrawMode ? true : controller.isEnabled,
-                    palette: palette,
-                    onToggle: { controller.toggleEnabled(withFeedback: true) }
-                )
-            }
-
-            // 2. Live Tactile Intensity Meter
-            LiveIntensityMeter(
-                bars: controller.spectrumBars,
-                level: controller.liveLevel,
-                beatFlash: controller.beatFlash,
-                isVisuallyLive: isVisuallyLive,
-                isDrawMode: controller.isDrawMode,
-                statusLabel: controller.statusLabel,
-                palette: palette
-            )
-
-            // 3. Hardware or Permission Banner (shown only when actionable)
-            if let warning = controller.hardwareWarning ?? captureErrorMessage {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(warning)
-                        .font(.system(size: 10.2, weight: .medium))
-                        .foregroundStyle(palette.textPrimary.opacity(0.84))
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 8) {
-                        if captureErrorMessage != nil {
-                            Button("Open Settings") {
-                                controller.openAudioPrivacySettings()
-                            }
-                            .buttonStyle(ThemedMiniButtonStyle(inverted: true, palette: palette))
-                        }
-                        Button("Retry") {
-                            controller.retryHardwareAndAudio()
-                        }
-                        .buttonStyle(ThemedMiniButtonStyle(inverted: false, palette: palette))
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.borderHi, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-
-            // 4. Perceptual Intensity Slider
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("INTENSITY")
-                        .font(.system(size: 9.2, weight: .semibold, design: .monospaced))
-                        .tracking(1.0)
-                        .foregroundStyle(palette.textMuted)
-                    Spacer()
-                    Text("\(Int((controller.intensity * 100).rounded()))%")
-                        .font(.system(size: 10.8, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.textPrimary)
-                }
-
-                ThemedSlider(value: $controller.intensity, palette: palette)
-            }
-            .opacity((controller.isEnabled || controller.isDrawMode || controller.isRingtoneSyncActive) ? 1.0 : 0.45)
-
-            // 5. Six Feel Presets (Symmetrical 2 x 3 Grid)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("FEEL")
-                        .font(.system(size: 9.2, weight: .semibold, design: .monospaced))
-                        .tracking(1.0)
-                        .foregroundStyle(palette.textMuted)
-                    Spacer()
-                    Text(
-                        controller.isRingtoneSyncActive
-                            ? "Syncing to incoming ringtone"
-                            : (controller.isDrawMode ? controller.drawTexture.shortDescription : controller.preset.subtitle)
-                    )
-                    .font(.system(size: 9.8, weight: .regular))
-                    .foregroundStyle(palette.textDim)
-                }
-
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        ForEach(topRowPresets) { item in
-                            presetPill(item)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        ForEach(bottomRowPresets) { item in
-                            presetPill(item)
-                        }
-                    }
-                }
-            }
-            .opacity(controller.isDrawMode ? 0.42 : 1.0)
-
-            dividerLine
-
-            // 6. Mode, Focus & Event-Driven Automation Toggles (Streamlined & Clean)
-            VStack(alignment: .leading, spacing: 7.5) {
-                DrawModeRow(
-                    isOn: controller.isDrawMode,
-                    selectedTexture: controller.drawTexture,
-                    palette: palette,
-                    onSelectTexture: { chosen in
-                        storedDrawTextureRaw = chosen.rawValue
-                        controller.selectDrawTexture(chosen)
-                    },
-                    onToggle: { controller.toggleDrawMode() }
-                )
-
-                AppFocusRow(
-                    isOn: controller.appFocusEnabled,
-                    selectedTarget: controller.appFocusTarget,
-                    activeAppLabel: controller.appFocusSnapshot.activeAppLabel,
-                    palette: palette,
-                    onSelectTarget: { chosen in
-                        storedAppFocusTargetRaw = chosen.rawValue
-                        controller.selectAppFocusTarget(chosen)
-                    },
-                    onToggle: {
-                        controller.toggleAppFocus()
-                        storedAppFocusEnabled = controller.appFocusEnabled
-                    }
-                )
-
-                ModeToggleRow(
-                    title: "Only vibrate when headphones are connected",
-                    subtext: "(Pauses automatically when using built-in speakers)",
-                    isOn: storedHeadphonesOnly,
-                    palette: palette,
-                    action: { storedHeadphonesOnly.toggle() }
-                )
-
-                ModeToggleRow(
-                    title: "Mac Haptics",
-                    subtext: "(Crisp clicks on Volume, Brightness, Spaces & App Switch)",
-                    isOn: storedMacHaptics,
-                    palette: palette,
-                    action: {
-                        storedMacHaptics.toggle()
-                        if storedMacHaptics {
-                            controller.triggerMacHapticsPreview()
-                        }
-                    }
-                )
-
-                ModeToggleRow(
-                    title: "4-Finger Tap to Pause/Resume",
-                    subtext: "(Tap 4 fingers anywhere on the trackpad to toggle)",
-                    isOn: storedFourFingerTap,
-                    palette: palette,
-                    action: { storedFourFingerTap.toggle() }
-                )
-
-                ModeToggleRow(
-                    title: "Automatically switch off when on a call",
-                    subtext: "(Pauses automatically while your mic is active on a call)",
-                    isOn: storedPauseOnCall,
-                    palette: palette,
-                    action: { storedPauseOnCall.toggle() }
-                )
-
-                ModeToggleRow(
-                    title: "Automatically switch off in Low Power Mode",
-                    subtext: "(Pauses automatically when Low Power Mode is on)",
-                    isOn: storedPauseInLowPower,
-                    palette: palette,
-                    action: { storedPauseInLowPower.toggle() }
-                )
-            }
-
-            // 7. Concise Inline Expandable About Card (Zero Extra Windows)
-            if showAbout {
-                Text("VibePAD \(kVibePADVersionTag) by SwayPeak — built off nospeaker's Force Touch haptic engine (os6 & shiwang), engineered into acoustics you can feel.")
-                    .font(.system(size: 9.8, weight: .regular))
-                    .lineSpacing(1.6)
-                    .foregroundStyle(palette.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(9)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(palette.border, lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            dividerLine
-
-            // 8. Footer: Launch at Login + Hotkey + About + Quit + V3 Versioned Corner Credits
-            VStack(alignment: .leading, spacing: 6.5) {
-                HStack(alignment: .center, spacing: 8) {
-                    ThemedCheckbox(
-                        label: "Launch at Login",
-                        isChecked: controller.launchAtLogin,
-                        palette: palette,
-                        action: { controller.setLaunchAtLogin(!controller.launchAtLogin) }
-                    )
-
-                    Spacer(minLength: 4)
-
-                    Text("⌥⇧V")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.textMuted)
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 2)
-                        .background(palette.surface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(palette.border, lineWidth: 0.9)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        .help("Global shortcut to toggle VibePAD on or off")
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showAbout.toggle()
-                        }
-                    } label: {
-                        Text("About")
-                            .font(.system(size: 10.5, weight: showAbout ? .semibold : .medium))
-                            .foregroundStyle(showAbout ? palette.textPrimary : palette.textMuted)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button("Quit", action: onQuit)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(palette.textMuted)
-                        .buttonStyle(.plain)
-                }
-
-                Text("\(kVibePADVersionTag) · Created by SwayPeak · Built off nospeaker (os6 & shiwang)")
-                    .font(.system(size: 8.5, weight: .regular))
-                    .foregroundStyle(palette.textDim.opacity(0.90))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if !controller.hasCompletedFirstTimeSetup {
+                FirstTimeSetupView(controller: controller, palette: palette)
+            } else {
+                mainControlBody
             }
         }
         .padding(14)
-        .frame(width: 318)
+        .frame(width: 320)
         .background(popoverBackground)
         .background(PopoverWindowStyler(theme: theme))
         .preferredColorScheme(theme == .clear ? nil : .dark)
@@ -2412,6 +3304,447 @@ private struct VibePopoverView: View {
         }
     }
 
+    private var mainControlBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // 1. Header: Brand + Tagline + 3 Theme Circles + Context Power Switch
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 8) {
+                    statusDot
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("VibePAD")
+                            .font(.system(size: 14, weight: .semibold))
+                            .tracking(0.35)
+                            .foregroundStyle(palette.textPrimary)
+                        Text("acoustics you can feel")
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(palette.textMuted)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                ThemeSwitcherCircles(selectedRaw: $themeRaw, palette: palette)
+
+                if controller.activeSection == .trackpad {
+                    ThemedToggle(
+                        isOn: controller.isDrawMode ? true : controller.isEnabled,
+                        palette: palette,
+                        onToggle: { controller.toggleEnabled(withFeedback: true) }
+                    )
+                } else {
+                    ThemedToggle(
+                        isOn: controller.keyboardLightEnabled,
+                        palette: palette,
+                        onToggle: { controller.toggleKeyboardLighting() }
+                    )
+                }
+            }
+
+            // 2. Dual-Section Pill Switcher (Trackpad · Keyboard Lighting)
+            SectionPillSwitcher(
+                selection: $controller.activeSection,
+                trackpadActive: controller.isEnabled || controller.isDrawMode,
+                keyboardActive: controller.keyboardLightEnabled,
+                palette: palette
+            )
+
+            // 3. Active Section Content
+            if controller.activeSection == .trackpad {
+                trackpadSectionView
+            } else {
+                keyboardLightingSectionView
+            }
+
+            // 4. Concise Expandable About Card (Credits os6 & shiwang + VibeEngine & VibeLightEngine story)
+            if showAbout {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("VibePAD \(kVibePADVersionTag) by SwayPeak")
+                        .font(.system(size: 10.0, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text("Started from nospeaker's MultitouchSupport haptic bridge (by os6 & shiwang) and rebuilt into two independent real-time engines: VibeEngine (100 Hz CoreAudio/vDSP tactile presets, Velvet Voice, Cinema, 4-mode Draw, Live Mic & Mac Haptics) and VibeLightEngine (zero-wear CoreBrightness keyboard lighting). All audio is analyzed locally and never recorded or sent anywhere.")
+                        .font(.system(size: 9.4, weight: .regular))
+                        .lineSpacing(1.6)
+                        .foregroundStyle(palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(palette.border, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            dividerLine
+
+            // 5. Footer: Launch at Login + Hotkey + About + Quit + Bottom Corner Credits & GitHub Updater Circle
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    ThemedCheckbox(
+                        label: "Launch at Login",
+                        isChecked: controller.launchAtLogin,
+                        palette: palette,
+                        action: { controller.setLaunchAtLogin(!controller.launchAtLogin) }
+                    )
+
+                    Spacer(minLength: 4)
+
+                    Text("⌥⇧V")
+                        .font(.system(size: 9.2, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.textMuted)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(palette.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 0.9)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .help("Global shortcut to toggle VibePAD Trackpad on or off")
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showAbout.toggle()
+                        }
+                    } label: {
+                        Text("About")
+                            .font(.system(size: 10.4, weight: showAbout ? .semibold : .medium))
+                            .foregroundStyle(showAbout ? palette.textPrimary : palette.textMuted)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("Quit", action: onQuit)
+                        .font(.system(size: 10.4, weight: .medium))
+                        .foregroundStyle(palette.textMuted)
+                        .buttonStyle(.plain)
+                }
+
+                // Bottom Corner Credits (left) + GitHub Self-Updater Circle (right)
+                HStack(alignment: .center, spacing: 6) {
+                    Text("\(kVibePADVersionTag) · Created by SwayPeak · Built off nospeaker")
+                        .font(.system(size: 8.4, weight: .regular))
+                        .foregroundStyle(palette.textDim.opacity(0.92))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
+                    Spacer(minLength: 4)
+
+                    UpdaterCornerControl(
+                        status: controller.updateStatus,
+                        palette: palette,
+                        onCheck: { controller.checkForUpdates() }
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Trackpad Section (VibeEngine)
+
+    private var trackpadSectionView: some View {
+        VStack(alignment: .leading, spacing: 9.5) {
+            LiveIntensityMeter(
+                bars: controller.spectrumBars,
+                level: controller.liveLevel,
+                beatFlash: controller.beatFlash,
+                dropBloomFlash: controller.dropBloomFlash,
+                isVisuallyLive: isTrackpadVisuallyLive,
+                isDrawMode: controller.isDrawMode,
+                statusLabel: controller.trackpadStatusLabel,
+                palette: palette
+            )
+
+            if let warning = controller.hardwareWarning ?? ((!controller.isDrawMode && !controller.isPausedByAutomation) ? captureErrorMessage : nil) {
+                warningBanner(warning, isAudioErr: captureErrorMessage != nil && controller.hardwareWarning == nil)
+            }
+
+            // Main Tactile Intensity Slider
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("INTENSITY")
+                        .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.textMuted)
+                    Spacer()
+                    Text("\(Int((controller.intensity * 100).rounded()))%")
+                        .font(.system(size: 10.6, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.textPrimary)
+                }
+
+                ThemedSlider(value: $controller.intensity, palette: palette)
+            }
+            .opacity((controller.isEnabled || controller.isDrawMode || controller.isRingtoneSyncActive) ? 1.0 : 0.45)
+
+            // 6 Feel Presets (2 x 3 Grid)
+            VStack(alignment: .leading, spacing: 5.5) {
+                HStack {
+                    Text("FEEL")
+                        .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.textMuted)
+                    Spacer()
+                    Text(
+                        controller.isRingtoneSyncActive
+                            ? "Syncing to incoming ringtone"
+                            : (controller.isDrawMode ? controller.drawTexture.shortDescription : controller.preset.subtitle)
+                    )
+                    .font(.system(size: 9.4, weight: .regular))
+                    .foregroundStyle(palette.textDim)
+                    .lineLimit(1)
+                }
+
+                VStack(spacing: 5.5) {
+                    HStack(spacing: 5.5) {
+                        ForEach(topRowPresets) { item in presetPill(item) }
+                    }
+                    HStack(spacing: 5.5) {
+                        ForEach(bottomRowPresets) { item in presetPill(item) }
+                    }
+                }
+            }
+            .opacity(controller.isDrawMode ? 0.42 : 1.0)
+
+            dividerLine
+
+            // Mode, Live Mic, Mac Haptics (with Dedicated Meter) & Disable Toggles
+            VStack(alignment: .leading, spacing: 6.5) {
+                DrawModeRow(
+                    isOn: controller.isDrawMode,
+                    selectedTexture: controller.drawTexture,
+                    palette: palette,
+                    onSelectTexture: { chosen in
+                        storedDrawTextureRaw = chosen.rawValue
+                        controller.selectDrawTexture(chosen)
+                    },
+                    onToggle: { controller.toggleDrawMode() }
+                )
+
+                AppFocusRow(
+                    isOn: controller.appFocusEnabled,
+                    selectedTarget: controller.appFocusTarget,
+                    activeAppLabel: controller.appFocusSnapshot.activeAppLabel,
+                    dimmed: controller.liveMicEnabled,
+                    palette: palette,
+                    onSelectTarget: { chosen in
+                        storedAppFocusTargetRaw = chosen.rawValue
+                        controller.selectAppFocusTarget(chosen)
+                    },
+                    onToggle: {
+                        controller.toggleAppFocus()
+                        storedAppFocusEnabled = controller.appFocusEnabled
+                    }
+                )
+
+                ModeToggleRow(
+                    title: "Live Mic",
+                    subtext: controller.liveMicEnabled && controller.isCalibratingMic
+                        ? "(Calibrating room noise floor...)"
+                        : "(React to room audio, voice & claps · bypasses Call Auto-Off)",
+                    isOn: controller.liveMicEnabled,
+                    palette: palette,
+                    action: { controller.toggleLiveMic() }
+                )
+
+                // Dedicated Mac Haptics card with its OWN independent intensity meter & slider
+                MacHapticsDedicatedCard(
+                    isOn: storedMacHaptics,
+                    intensity: $controller.macHapticsIntensity,
+                    meterLevel: controller.macHapticsMeterLevel,
+                    lastBadge: controller.macHapticsLastBadge,
+                    palette: palette,
+                    onToggle: {
+                        storedMacHaptics.toggle()
+                        if storedMacHaptics {
+                            controller.triggerMacHapticsPreview(kind: .spaceSwipe)
+                        }
+                    },
+                    onPreview: {
+                        controller.triggerMacHapticsPreview(kind: .sliderPreview)
+                    }
+                )
+
+                ModeToggleRow(
+                    title: "Only vibrate when headphones are connected",
+                    subtext: "(Pauses automatically when using built-in speakers)",
+                    isOn: storedHeadphonesOnly,
+                    palette: palette,
+                    action: { storedHeadphonesOnly.toggle() }
+                )
+
+                ModeToggleRow(
+                    title: "4-Finger Tap to Pause/Resume",
+                    subtext: "(Tap 4 fingers anywhere on the trackpad to toggle)",
+                    isOn: storedFourFingerTap,
+                    palette: palette,
+                    action: { storedFourFingerTap.toggle() }
+                )
+
+                ModeToggleRow(
+                    title: "Automatically switch off when on a call",
+                    subtext: "(Pauses automatically while your mic is active on a call)",
+                    isOn: storedPauseOnCall,
+                    palette: palette,
+                    action: { storedPauseOnCall.toggle() }
+                )
+
+                ModeToggleRow(
+                    title: "Automatically switch off in Low Power Mode",
+                    subtext: "(Pauses automatically when Low Power Mode is on)",
+                    isOn: storedPauseInLowPower,
+                    palette: palette,
+                    action: { storedPauseInLowPower.toggle() }
+                )
+            }
+        }
+    }
+
+    // MARK: - Keyboard Lighting Section (VibeLightEngine)
+
+    private var keyboardLightingSectionView: some View {
+        VStack(alignment: .leading, spacing: 10.5) {
+            LiveKeyboardGlowVisualizer(
+                glowLevel: controller.keyboardLiveLevel,
+                dropBloom: controller.keyboardDropBloom,
+                ceiling: controller.keyboardBrightness,
+                isLive: isKeyboardVisuallyLive,
+                statusLabel: controller.keyboardStatusLabel,
+                palette: palette
+            )
+
+            if let warning = controller.keyboardHardwareWarning ?? ((controller.shouldRunKeyboardAudio) ? captureErrorMessage : nil) {
+                warningBanner(warning, isAudioErr: captureErrorMessage != nil && controller.keyboardHardwareWarning == nil)
+            }
+
+            // Conjoined Mac Keyboard Brightness Slider (1:1 Synced with macOS Control Center)
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(spacing: 6) {
+                    Text("BRIGHTNESS")
+                        .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.textMuted)
+
+                    Text("MAC SYNC")
+                        .font(.system(size: 7.6, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.textDim)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(palette.surface))
+                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.8))
+
+                    Spacer()
+
+                    Text("\(Int((controller.keyboardBrightness * 100).rounded()))%")
+                        .font(.system(size: 10.6, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.textPrimary)
+                }
+
+                ThemedSlider(value: $controller.keyboardBrightness, palette: palette)
+            }
+            .opacity(controller.keyboardHardwareWarning == nil ? 1.0 : 0.45)
+
+            // 2 x 2 Lighting Mode Grid
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("LIGHTING")
+                        .font(.system(size: 9.0, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.textMuted)
+                    Spacer()
+                    Text(controller.keyboardLightMode.subtitle)
+                        .font(.system(size: 9.3, weight: .regular))
+                        .foregroundStyle(palette.textDim)
+                        .lineLimit(1)
+                }
+
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(topRowLights) { mode in lightModePill(mode) }
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(bottomRowLights) { mode in lightModePill(mode) }
+                    }
+                }
+            }
+            .opacity(controller.keyboardHardwareWarning == nil ? 1.0 : 0.45)
+
+            dividerLine
+
+            // Keyboard Lighting Controls + Disable Section
+            VStack(alignment: .leading, spacing: 8) {
+                ModeToggleRow(
+                    title: "Keep Soft Base Glow",
+                    subtext: "(Keeps keys softly lit between beats during music; off = full dark-to-bright contrast)",
+                    isOn: controller.keyboardKeepSoftBase,
+                    palette: palette,
+                    action: { controller.keyboardKeepSoftBase.toggle() }
+                )
+
+                ModeToggleRow(
+                    title: "Live Mic",
+                    subtext: "(Sync keyboard lighting & trackpad to room music, voice & claps)",
+                    isOn: controller.liveMicEnabled,
+                    palette: palette,
+                    action: { controller.toggleLiveMic() }
+                )
+
+                ModeToggleRow(
+                    title: "Automatically switch off when on a call",
+                    subtext: "(Pauses lighting & restores original brightness while on a call)",
+                    isOn: controller.kbPauseOnCall,
+                    palette: palette,
+                    action: { controller.kbPauseOnCall.toggle() }
+                )
+
+                ModeToggleRow(
+                    title: "Automatically switch off in Low Power Mode",
+                    subtext: "(Pauses lighting & restores original brightness in Low Power Mode)",
+                    isOn: controller.kbPauseInLowPowerMode,
+                    palette: palette,
+                    action: { controller.kbPauseInLowPowerMode.toggle() }
+                )
+            }
+        }
+    }
+
+    // MARK: - Shared Helpers
+
+    private func warningBanner(_ text: String, isAudioErr: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(text)
+                .font(.system(size: 9.8, weight: .medium))
+                .foregroundStyle(palette.textPrimary.opacity(0.86))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                if isAudioErr {
+                    Button(isMicPermissionError ? "Open Mic Settings" : "Open Settings") {
+                        if isMicPermissionError {
+                            controller.openMicrophonePrivacySettings()
+                        } else {
+                            controller.openAudioPrivacySettings()
+                        }
+                    }
+                    .buttonStyle(ThemedMiniButtonStyle(inverted: true, palette: palette))
+                }
+                Button("Retry") {
+                    controller.retryHardwareAndAudio()
+                }
+                .buttonStyle(ThemedMiniButtonStyle(inverted: false, palette: palette))
+            }
+        }
+        .padding(9.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.borderHi, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     @ViewBuilder
     private var popoverBackground: some View {
         switch theme {
@@ -2444,21 +3777,34 @@ private struct VibePopoverView: View {
             controller.selectPreset(item)
         } label: {
             Text(item.title)
-                .font(.system(size: 10.6, weight: selected ? .semibold : .medium))
+                .font(.system(size: 10.4, weight: selected ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.84)
                 .foregroundStyle(selected ? palette.activeInk : palette.textMuted)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6.5)
+                .padding(.vertical, 6)
                 .padding(.horizontal, 5)
-                .background(
-                    Capsule()
-                        .fill(selected ? palette.activeFill : palette.surface)
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(selected ? palette.activeFill : palette.border, lineWidth: 1)
-                )
+                .background(Capsule().fill(selected ? palette.activeFill : palette.surface))
+                .overlay(Capsule().strokeBorder(selected ? palette.activeFill : palette.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .animation(.spring(response: 0.22, dampingFraction: 0.8), value: selected)
+    }
+
+    private func lightModePill(_ mode: KeyboardLightMode) -> some View {
+        let selected = (controller.keyboardLightMode == mode)
+        return Button {
+            controller.selectKeyboardLightMode(mode)
+        } label: {
+            Text(mode.title)
+                .font(.system(size: 10.6, weight: selected ? .semibold : .medium))
+                .lineLimit(1)
+                .foregroundStyle(selected ? palette.activeInk : palette.textMuted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .padding(.horizontal, 6)
+                .background(Capsule().fill(selected ? palette.activeFill : palette.surface))
+                .overlay(Capsule().strokeBorder(selected ? palette.activeFill : palette.border, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .animation(.spring(response: 0.22, dampingFraction: 0.8), value: selected)
@@ -2466,18 +3812,26 @@ private struct VibePopoverView: View {
 
     @ViewBuilder
     private var statusDot: some View {
+        let activeLive = (controller.activeSection == .trackpad)
+            ? isTrackpadVisuallyLive
+            : (controller.shouldRunKeyboardLighting && isKeyboardVisuallyLive)
+        let activePaused = (controller.activeSection == .trackpad)
+            ? (controller.isEnabled && (isSleeping || controller.isPausedByAutomation || controller.isWaitingForFocusedApp))
+            : (controller.keyboardLightEnabled && (isSleeping || controller.isKeyboardPausedByAutomation))
+        let pulseVal = (controller.activeSection == .trackpad) ? controller.beatFlash : controller.keyboardLiveLevel
+
         ZStack {
-            if isVisuallyLive {
+            if activeLive {
                 Circle()
-                    .fill(palette.activeFill.opacity(0.22 + Double(controller.beatFlash) * 0.45))
+                    .fill(palette.activeFill.opacity(0.22 + Double(pulseVal) * 0.45))
                     .frame(width: 14, height: 14)
-                    .scaleEffect(1.0 + CGFloat(controller.beatFlash) * 0.35)
-                    .animation(.easeOut(duration: 0.08), value: controller.beatFlash)
+                    .scaleEffect(1.0 + CGFloat(pulseVal) * 0.35)
+                    .animation(.easeOut(duration: 0.08), value: pulseVal)
 
                 Circle()
                     .fill(palette.activeFill)
                     .frame(width: 7, height: 7)
-            } else if controller.isEnabled && (isSleeping || controller.isPausedByAutomation || controller.isWaitingForFocusedApp) {
+            } else if activePaused {
                 Circle()
                     .strokeBorder(palette.textMuted, lineWidth: 1.5)
                     .frame(width: 8, height: 8)
@@ -2497,7 +3851,7 @@ private struct ThemedMiniButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 10.2, weight: .semibold))
+            .font(.system(size: 10.0, weight: .semibold))
             .foregroundStyle(inverted ? palette.activeInk : palette.textPrimary)
             .padding(.horizontal, 10)
             .padding(.vertical, 4.5)
@@ -2578,7 +3932,7 @@ private struct PopoverWindowStyler: NSViewRepresentable {
     }
 }
 
-// MARK: - App Delegate & Menu Bar Host
+// MARK: - App Delegate, Signal Safety & Menu Bar Host
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
@@ -2589,6 +3943,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var iconAnimator: PeaceIconAnimator!
     private var hotKey: GlobalHotKey?
     private var outsideClickMonitor: Any?
+    private var sigTermSource: DispatchSourceSignal?
+    private var sigIntSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -2597,6 +3953,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         controller = VibeController()
+        installEmergencySignalHandlers()
 
         // 1. Menu Bar Status Item with Animated Peace-Sign Vector Icon
         statusItem = NSStatusBar.system.statusItem(withLength: 26)
@@ -2608,7 +3965,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         iconAnimator = PeaceIconAnimator(button: statusItem.button)
-        iconAnimator.update(energy: 0, enabled: controller.isEnabled, sleepingOrPaused: controller.isPausedByAutomation)
+        iconAnimator.update(
+            energy: 0,
+            enabled: controller.anyEngineEnabled,
+            sleepingOrPaused: controller.isPausedByAutomation && !controller.shouldRunKeyboardLighting
+        )
 
         controller.onMenuBarPulse = { [weak self] level, enabled, sleepingOrPaused in
             self?.iconAnimator.update(energy: level, enabled: enabled, sleepingOrPaused: sleepingOrPaused)
@@ -2630,9 +3991,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         popover = NSPopover()
         popover.contentViewController = hosting
-        popover.behavior = .transient
+        popover.behavior = controller.hasCompletedFirstTimeSetup ? .transient : .applicationDefined
         popover.animates = true
         popover.delegate = self
+
+        controller.onFirstTimeSetupCompleted = { [weak self] in
+            guard let self else { return }
+            self.popover.behavior = .transient
+            if self.popover.isShown {
+                self.installOutsideMonitor()
+            }
+        }
 
         let initialTheme = AppTheme(rawValue: UserDefaults.standard.string(forKey: "vibepad.theme") ?? "") ?? .blackWhite
         applyPopoverAppearance(for: initialTheme)
@@ -2641,12 +4010,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hotKey = GlobalHotKey { [weak self] in
             self?.controller.toggleEnabled(withFeedback: true)
         }
+
+        // 4. First-Time Setup ONLY Auto-Open: pops open cleanly ONCE on very first launch!
+        if !controller.hasCompletedFirstTimeSetup {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, !self.controller.hasCompletedFirstTimeSetup, let button = self.statusItem.button else { return }
+                self.openPopover(anchor: button)
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         removeOutsideMonitor()
+        sigTermSource?.cancel()
+        sigIntSource?.cancel()
         iconAnimator?.stop()
         controller?.shutdown()
+    }
+
+    /// Guarantees clean MTActuatorClose + exact keyboard brightness restoration even on SIGTERM / SIGINT.
+    private func installEmergencySignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { [weak self] in
+            self?.iconAnimator?.stop()
+            self?.controller?.shutdown()
+            exit(0)
+        }
+        term.resume()
+        sigTermSource = term
+
+        signal(SIGINT, SIG_IGN)
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intr.setEventHandler { [weak self] in
+            self?.iconAnimator?.stop()
+            self?.controller?.shutdown()
+            exit(0)
+        }
+        intr.resume()
+        sigIntSource = intr
     }
 
     private func applyPopoverAppearance(for theme: AppTheme) {
@@ -2669,14 +4071,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         togglePopover(anchor: sender)
     }
 
+    private func openPopover(anchor: NSStatusBarButton) {
+        guard !popover.isShown else { return }
+        controller.setPopoverVisible(true)
+        popover.behavior = controller.hasCompletedFirstTimeSetup ? .transient : .applicationDefined
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        if controller.hasCompletedFirstTimeSetup {
+            installOutsideMonitor()
+        }
+    }
+
     private func togglePopover(anchor: NSStatusBarButton) {
         if popover.isShown {
             closePopover()
         } else {
-            controller.setPopoverVisible(true)
-            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
-            installOutsideMonitor()
+            openPopover(anchor: anchor)
         }
     }
 
@@ -2712,10 +4122,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let toggleTitle = controller.isDrawMode
             ? "Exit Draw Mode  (⌥⇧V)"
-            : (controller.isEnabled ? "Turn Off VibePAD  (⌥⇧V)" : "Turn On VibePAD  (⌥⇧V)")
+            : (controller.isEnabled ? "Turn Off Trackpad  (⌥⇧V)" : "Turn On Trackpad  (⌥⇧V)")
         let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggle), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
+
+        let kbItem = NSMenuItem(
+            title: controller.keyboardLightEnabled ? "Turn Off Keyboard Lighting" : "Turn On Keyboard Lighting",
+            action: #selector(menuToggleKeyboardLighting),
+            keyEquivalent: ""
+        )
+        kbItem.target = self
+        menu.addItem(kbItem)
 
         let drawItem = NSMenuItem(title: "Draw Mode (\(controller.drawTexture.title))", action: #selector(menuToggleDraw), keyEquivalent: "")
         drawItem.target = self
@@ -2745,6 +4163,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         menu.addItem(.separator())
+
+        let updateItem = NSMenuItem(title: "Check for Updates...", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let quitItem = NSMenuItem(title: "Quit VibePAD \(kVibePADVersionTag)", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -2756,6 +4179,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func menuToggle() {
         controller.toggleEnabled(withFeedback: true)
+    }
+
+    @objc private func menuToggleKeyboardLighting() {
+        controller.toggleKeyboardLighting()
     }
 
     @objc private func menuToggleDraw() {
@@ -2773,6 +4200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
               let chosen = FeelPreset(rawValue: raw) else { return }
         if controller.isDrawMode { controller.isDrawMode = false }
         controller.selectPreset(chosen)
+    }
+
+    @objc private func menuCheckForUpdates() {
+        if let button = statusItem.button {
+            openPopover(anchor: button)
+        }
+        controller.checkForUpdates()
     }
 
     @objc private func quitApp() {

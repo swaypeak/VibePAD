@@ -1,94 +1,180 @@
-# VibePAD
+<p align="center">
+  <img src="docs/brand/icon.png" width="96" alt="VibePAD icon">
+</p>
 
-**Acoustics you can feel.**
+<h1 align="center">VibePAD</h1>
 
-VibePAD is an ultra-lightweight, native macOS menu bar app written in pure Swift with **zero third-party dependencies**. It turns your MacBook's Force Touch trackpad (or Magic Trackpad 2+) into a physical tactile surface that pulses with your music's bass, beat, and vocal cadence—without needing virtual audio drivers like BlackHole and without interfering with normal clicking and dragging.
+<p align="center">
+  <b>Acoustics you can feel.</b><br>
+  Turn your MacBook Force Touch trackpad and backlit keyboard into physical, music-synced surfaces.<br>
+  Pure native Swift with zero third-party dependencies — no virtual audio drivers like BlackHole required.
+</p>
 
-Built off [`os6/nospeaker`](https://github.com/os6/nospeaker)'s `MultitouchSupport.framework` haptic bridge (by `os6` & `shiwang`), VibePAD replaces speech synthesis with live system audio capture, `Accelerate`/`vDSP` DSP, and sculpted low-frequency tactile synthesis.
+<p align="center">
+  <img alt="macOS 14.2+" src="https://img.shields.io/badge/macOS-14.2%2B-1d1d1f?logo=apple&logoColor=white">
+  <img alt="Universal Binary arm64 and x86_64" src="https://img.shields.io/badge/universal-arm64%20%7C%20x86__64-0a84ff">
+  <img alt="Swift Pure Native" src="https://img.shields.io/badge/Swift-zero%20dependencies-34c759?logo=swift&logoColor=white">
+  <a href="https://github.com/swaypeak/VibePAD/releases/latest"><img alt="Release v4.0.0" src="https://img.shields.io/badge/release-v4.0.0-ff9f0a"></a>
+  <a href="#license-and-attribution"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-ff9f0a"></a>
+</p>
 
----
-
-## Features
-
-### 6 Musical & Cinematic Feel Presets
-- **Bass Only** — Deep sub-bass bed (`62–100 Hz`) paired with a pitch-dropping kick thump (`62–142 Hz`).
-- **Rhythm + Bass** — Dual-layer tactile groove separating deep 808/kick weight and crisp rhythmic snaps (`176–206 Hz`) simultaneously.
-- **Cinema** — IMAX / DualSense mode with active center-dialog suppression so casual movie or YouTube talking stays serene while `< 78 Hz` LFE swells, footsteps, punches, and explosions hit with full dynamic contrast.
-- **Lyrics** — V3 **Velvet Voice** soft vocal articulation (built off `nospeaker`). Uses a `21.3 ms` phoneme window, Wiener stereo Mid/Side isolation, 512-pt Boersma/Comb pitch tracking, 12 kHz Order-14 LPC + Harmonic-Comb ordered `F1 + F2` formants capped cleanly at `≤ 2,320 Hz`, per-pulse `24 ms` articulatory tongue-slew glides, `1.36×` Gaussian FOF overlap-add, a rattle-free linear ceiling (`≤ 0.48`), warm chest fundamental body, and feather-soft `1.65–2.35 kHz` airy consonants (`≤ 0.15`).
-- **Full Song** — Weaves deep sub-bass/kick punch (`62–132 Hz`) right alongside warm `F1 + F2` vocals, transitioning seamlessly to punchy bass+rhythm during instrumental breaks.
-- **Subtle** — Featherweight background pulse designed for focus, coding, or writing.
-
-### Multi-Finger Silent **Draw** Mode (4 Textures) & **App Focus**
-- **Draw** toggle with a compact Apple-style bubble dropdown (`Regular`, `Micro-Clicks`, `Strings`, `Elastic`), strictly within the `60–215 Hz` silent tactile band and tracking up to 10 simultaneous fingers:
-  - **Regular** — Full V1 multi-finger draw feel: adaptive pencil grain on slow strokes blending into lush resonant glides on fast strokes.
-  - **Micro-Clicks** — Crisp discrete mechanical detent ticks triggered at fixed physical travel intervals.
-  - **Strings** — 8 virtual vertical silent bass strings (`65–204 Hz`) that pluck crisply as fingers strum across them.
-  - **Elastic** — Pull away from your touch-down anchor for tightening tension ticks (`76–200 Hz`) and a two-pulse snap-back recoil on release.
-- **App Focus** toggle with a compact Apple-style bubble dropdown (`Playing Now`, `Apple Music`, `Spotify`, `YouTube`) powered by event-driven CoreAudio process taps (`CATapDescription(stereoMixdownOfProcesses:)`):
-  - Isolates only the chosen player (blocking notification chimes, alerts, and other apps), remembers your preferred Feel preset automatically per app, and completely tears down the audio tap for **0% CPU** whenever that app isn't playing.
-
-### Tactile Polish, Mac Haptics, Themes & Smart Automation
-- **Mac Haptics** — Zero-polling, zero-permission tactile clicks on Volume/Mute (native CoreAudio output device listeners with pitch climb & 0%/100% end-stop bump), Brightness (`DisplayServices` native notifications with Auto-Brightness drift filtering), Desktop Space swipes (`activeSpaceDidChangeNotification`), and App Switching (`didActivateApplicationNotification`).
-- **Built-In Velvet Fade-In & Ringtone Sync** — Smooth ~350 ms ease-out gain ramp on playback start and event-driven incoming call ringtone sync running cleanly in the background with zero menu clutter.
-- **Animated Peace-Sign Menu Bar Icon** — Template vector icon adapting automatically to light/dark menu bars, driven by a coupled harmonic micro-oscillation when active and zero timers/redraws when idle or paused.
-- **3 Live Themes (`@AppStorage`)** — Switch instantly via 3 small circular swatches:
-  1. **Black & White** — Obsidian `#000000` background, white typography, monochrome controls.
-  2. **Clear** — Neutral cloudy frosted glass (`NSVisualEffectView`) with zero blue tint.
-  3. **Accent Matching** — Adapts highlights to your macOS system accent color with automatic contrast ink.
-- **Perceptual Low-Intensity Response** — Non-linear concave psychophysical curve (`u^0.66`), dead-zone compensation, and low-intensity transient sharpening keep kicks crisp even between 15% and 45%.
-- **4-Finger Tap to Pause/Resume** — Optional zero-allocation `MultitouchSupport` gesture recognizer to toggle VibePAD anywhere on the trackpad (rejects swipes/drags and clicks).
-- **Event-Driven Auto-Pause (Zero Polling):**
-  - **On a Call** — CoreAudio listener (`kAudioDevicePropertyDeviceIsRunningSomewhere`) on the default mic catches FaceTime, Zoom, Discord, Meet, Slack, etc.
-  - **Low Power Mode** — Observes `NSProcessInfoPowerStateDidChange`.
-  - **Headphones Only** — CoreAudio output route listener (`kAudioHardwarePropertyDefaultOutputDevice` / `kAudioDevicePropertyTransportType` / `kAudioDevicePropertyDataSource`) pauses automatically when using built-in speakers.
-- **Auto-Sleep on Silence** — Cancels the DSP/haptic loop completely after ~2.5 s of silence (`<-58 dBFS`) and wakes instantaneously when playback resumes.
-- **Auto-Duck on Click / Drag** — Pauses haptics for ~260–300 ms during normal clicks, drags, and Force Touch presses so trackpad clicks stay crisp.
-- **Global Hotkey & Launch at Login** — Toggle anytime with `⌥⇧V` (Carbon `RegisterEventHotKey`, no Accessibility permission needed) and optional `SMAppService.mainApp` login item.
+<p align="center">
+  <a href="https://github.com/swaypeak/VibePAD/releases/latest">Download v4.0.0</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#modes">Modes</a> ·
+  <a href="#install-from-source">Install</a> ·
+  <a href="#hardware-and-compatibility">Compatibility</a> ·
+  <a href="#license-and-attribution">License</a>
+</p>
 
 ---
 
-## Hardware Safety Guarantees
+## Quick start
 
-- **Hard Ceiling:** `hardMaxLevel` is strictly capped at `0.90` (`Lyrics` capped softly at `≤ 0.48` for rattle-free warm vocals) so the Force Touch Taptic Engine is never overdriven.
-- **Normalized Tones:** All multi-tone actuation dictionaries normalize amplitudes to sum to `1.0` (preventing driver stalling) and clamp durations safely to `3.0–40 ms`.
-- **Safe Frequency Windows:** Bass, rhythm+bass, cinema, subtle, draw (all 4 textures), mac haptics, and ringtone modes are strictly clamped to `60–215 Hz`; Velvet Voice vocal formant modes (`Lyrics` and `Full Song`) are warmly capped at `≤ 2,420 Hz`.
-- **Clean Teardown:** Properly closes `MTActuatorClose` and stops audio taps on sleep/quit.
-
----
-
-## Project Structure
-
-- [`VibePADApp.swift`](VibePADApp.swift) — Menu bar `NSStatusItem` + `PeaceIconAnimator`, `VibeController` state machine, theme system, SwiftUI popover UI, `⌥⇧V` global hotkey, `SMAppService` launch at login, and inline About card.
-- [`AudioAnalyzer.swift`](AudioAnalyzer.swift) — Stereo macOS 14.2+ Core Audio Process Tap capture, zero-allocation Mid/Side ring buffer, `Accelerate`/`vDSP` 2048-point FFT, bass/beat onset & F1/F2 vocal formant DSP, `CallActivityMonitor`, and `OutputRouteMonitor`.
-- [`HapticEngine.swift`](HapticEngine.swift) — Dynamic `MultitouchSupport.framework` bridge, perceptual intensity curve, Velvet Fade-In, preset synthesis, click/drag auto-ducking, Multi-Finger Draw engine, and 4-Finger Tap recognizer.
-- [`Info.plist`](Info.plist) — Background app (`LSUIElement = true`), `NSAudioCaptureUsageDescription`, minimum macOS `14.2`, icon metadata.
-- [`build.sh`](build.sh) — Builds a Universal (`arm64` + `x86_64`) standalone `VibePAD.app` bundle, compiles `AppIcon.icns` + `Assets.car` from `image.jpeg`, and ad-hoc signs it.
-- [`image.jpeg`](image.jpeg) — Source artwork for the VibePAD app icon.
-
----
-
-## Requirements & Building
-
-- **macOS 14.2+** (Sonoma, Sequoia, or newer) for driverless Core Audio Process Taps
-- **Force Touch trackpad** (MacBook 2015+ or Magic Trackpad 2+)
-- **Xcode / Swift toolchain** (`swiftc`, `lipo`, `iconutil`, `codesign`; `actool` optional for `Assets.car`)
+Download **[`VibePAD-v4.0.0.dmg`](https://github.com/swaypeak/VibePAD/releases/latest)**, drag **VibePAD.app** into **Applications**, and open it from your menu bar — or build directly from source:
 
 ```bash
+git clone https://github.com/swaypeak/VibePAD && cd VibePAD
+./build.sh && open build/VibePAD.app
+```
+
+On first launch, a short **First-Time Setup** walkthrough explains the local **System Audio Recording Only** permission and lets you demo both engines (or skip straight to the app with **I'll learn it myself**). No audio is ever recorded or sent anywhere, and there are zero background network calls until you click the corner self-updater.
+
+*(Because the release is ad-hoc signed, if macOS Gatekeeper blocks the first launch, right-click **VibePAD.app** → **Open** or run `xattr -cr /Applications/VibePAD.app`.)*
+
+### Dual engines, App Focus & Live Mic
+
+- **Dual-engine popover (`Trackpad` · `Keyboard Lighting`):** Switch between Force Touch haptics and MacBook keyboard lighting inside one compact menu bar popover with zero extra windows. Both engines run together off **one shared 100 Hz DSP pass** (~`0.50%` combined CPU when active; `0.0%` CPU when idle or sleeping), or independently.
+- **Native Mac Keyboard Sync (`CoreBrightness`):** VibePAD's `BRIGHTNESS` slider (`MAC SYNC`) stays 1:1 synchronized in both directions with macOS Control Center and your keyboard brightness keys (`100%` = true max brilliance), while keeping **Adjust keyboard brightness in low light** intact and restoring your exact brightness on pause, off, sleep, quit, or `SIGTERM`/`SIGINT`.
+- **App Focus & per-app memory:** Isolate `Apple Music`, `Spotify`, `YouTube`, or `Playing Now` with CoreAudio process taps (`CATapDescription`), block system notification chimes, remember your preferred Feel preset per app, and tear down the tap automatically for `0%` CPU when that app pauses.
+- **Live Mic & Clap Trigger:** Low-latency CoreAudio mic capture (auto-rebinding when AirPods or input devices change) with `0.5 s` automatic room noise-floor calibration and synchronized trackpad + keyboard light ripples when you clap or tap a beat.
+
+## What's new in V4
+
+| Addition | Details | Engine |
+|---|---|---|
+| **Keyboard Lighting** | 4 optical modes (`Music Glow`, `Beat Pulse`, `Vocal Glow`, `Calm Breath`) with Stevens' gamma scaling, Keep Soft Base Glow (`24%`), and zero-wear `commit: false` fades | `VibeLightEngine` |
+| **Single-Pass 100 Hz DSP** | One shared `Accelerate`/`vDSP` FFT & envelope pass drives both trackpad haptics and keyboard lighting simultaneously | `AudioAnalyzer` |
+| **Drop-Bloom Detector** | Rolling ~`2.5 s` energy-contrast detector triggers a synchronized `1.18×` swell across haptics and keyboard lighting when a drop hits | Shared DSP |
+| **Live Mic + Mac Haptics** | Room mic mode with clap ripples plus a dedicated `Mac Haptics` intensity slider & 14-bar meter for Volume, Mute, Brightness, Space swipes, and App switches | `VibeEngine` |
+| **One-Click Self-Updater** | Corner refresh button checks `releases/latest` on demand, verifies `CryptoKit` SHA-256 + `codesign`, atomically swaps `VibePAD.app`, and relaunches | `VibeUpdater` |
+
+## How it works
+
+```text
+ System Audio (CATapDescription) ──┐
+                                   ├──▶ AudioAnalyzer (100 Hz vDSP) ──┬──▶ VibeEngine (MultitouchSupport) ──▶ Force Touch Trackpad
+ Live Mic (CoreAudio input) ───────┘    Mid/Side · F0/F1/F2 · Bloom   └──▶ VibeLightEngine (CoreBrightness) ──▶ Keyboard Backlight
+```
+
+1. **Capture without virtual drivers:** macOS 14.2+ CoreAudio Process Taps (`CATapDescription(stereoMixdownOfProcesses:)`) capture system or per-app audio locally with zero BlackHole or kernel extensions.
+2. **Analyze in a single 100 Hz pass:** A zero-allocation stereo Mid/Side ring buffer feeds `Accelerate`/`vDSP` 2048-pt FFTs, onset detectors, `~2.5 s` Drop-Bloom contrast, and 1024-pt Velvet Voice pitch/formant tracking (`F1 + F2`).
+3. **Actuate safely:** `VibeEngine` synthesizes normalized multi-tone waveforms via `MultitouchSupport.framework` (`MTActuator*`, direct-CF hot path), while `VibeLightEngine` drives `KeyboardBrightnessClient` with `commit: false` and finite/clamp guards.
+4. **Sleep at 0% CPU:** Auto-Sleep cancels the DSP/haptic loop after `~2.5 s` of silence (`<-58 dBFS`), and event-driven CoreAudio listeners pause immediately for calls, Low Power Mode, built-in speakers, and trackpad clicks/drags.
+
+## Modes
+
+### Trackpad Feel Presets (`VibeEngine`)
+
+| Mode | Signal & Band | Feels like |
+|---|---|---|
+| **Bass Only** | Sub-bass bed (`62–100 Hz`) + pitch-drop kick (`62–142 Hz`) + Drop-Bloom | Deep 808 weight and clean kick thumps |
+| **Rhythm + Bass** | Sub/kick layer + crisp transient snaps (`176–206 Hz`) | Full dual-layer drum pocket |
+| **Cinema** | Center-dialog suppression + `< 78 Hz` LFE & impact detection | Calm during casual talking; full punch on explosions, footsteps, and hits |
+| **Lyrics** | Wiener Mid/Side + 512-pt Boersma/Comb `f0` + Order-14 LPC `F1+F2` (`≤ 2,320 Hz`), `1.36×` FOF OLA, `≤ 0.48` ceiling | **Velvet Voice** warm, rattle-free vocal articulation with soft `1.65–2.34 kHz` consonants |
+| **Full Song** | Deep sub/kick (`62–132 Hz`) + pitch-synchronous `F1 + F2` vocals | Vocals and bass together, switching cleanly to bass + rhythm on instrumentals |
+| **Subtle** | Featherweight low-frequency pulse | Gentle background groove for coding, reading, or writing |
+
+### Keyboard Lighting Modes (`VibeLightEngine`)
+
+| Mode | Source | Looks like |
+|---|---|---|
+| **Music Glow** | Sub-bass + mid-harmonics + Drop-Bloom | Adaptive optical wave riding bass swells up to 100% of Mac brightness |
+| **Beat Pulse** | Kick & snare transients | Crisp groove flashes with smooth decay tails |
+| **Vocal Glow** | Isolated center vocals & melody | Shimmering brightness following lyrical phrasing |
+| **Calm Breath** | Internal `~5.6 s` cosine wave (no audio tap) | Slow meditative breathing glow at near-zero CPU |
+
+### Multi-Finger Draw Textures (`60–215 Hz`, up to 10 fingers)
+
+| Texture | Feel |
+|---|---|
+| **Regular** | Adaptive pencil grain on slow strokes blending into resonant glides on fast strokes |
+| **Micro-Clicks** | Crisp discrete mechanical detent ticks at fixed physical travel intervals |
+| **Strings** | 8 virtual vertical bass strings (`65–204 Hz`) that pluck as fingers strum across |
+| **Elastic** | Tightening tension ticks as you pull from touch-down, plus a two-pulse snap-back recoil on release |
+
+Also included: **3 live themes** (`Black & White`, `Clear`, `Accent Matching`), **Velvet Fade-In** (`~350 ms` ease-out wake ramp), **Ringtone Vibration Sync**, **4-Finger Tap** pause/resume, **`⌥⇧V`** global hotkey, and **Launch at Login** (`SMAppService`).
+
+## Install from source
+
+Requires **macOS 14.2+** (Sonoma, Sequoia, or newer) and Xcode Command Line Tools (`swiftc`, `lipo`, `iconutil`, `codesign`; `actool` optional for `Assets.car`):
+
+```bash
+git clone https://github.com/swaypeak/VibePAD && cd VibePAD
 chmod +x build.sh
 ./build.sh
 open build/VibePAD.app
 ```
 
-To install into `/Applications`:
+Install into `/Applications`:
 
 ```bash
 cp -R build/VibePAD.app /Applications/
 ```
 
-On first launch, allow **System Audio Recording Only** when prompted by macOS so VibePAD can analyze playing media locally. No audio is ever recorded or sent anywhere.
+## Hardware and compatibility
 
----
+### Devices & macOS
+
+| Target | Status | Details |
+|---|---|---|
+| Apple Silicon & Intel Macs (macOS 14.2+) | ✅ | Built as a Universal (`arm64` + `x86_64`) binary for CoreAudio Process Taps |
+| MacBook Force Touch Trackpad (2015+) | ✅ | Full `VibeEngine` presets, 4-texture Draw, Mac Haptics, and 4-finger tap |
+| Magic Trackpad 2+ | ✅ | Works as an external Force Touch tactile surface |
+| MacBook Backlit Keyboard | ✅ | Driven natively via `CoreBrightness.framework` (`KeyboardBrightnessClient`) |
+| Mac App Store | ⚠️ | Not distributed via MAS due to private `MultitouchSupport` / `CoreBrightness` frameworks |
+
+### Safety guarantees
+
+| Guard | Limit | Purpose |
+|---|---|---|
+| **Force Touch ceiling** | `hardMaxLevel ≤ 0.90` (`Lyrics ≤ 0.48`) | Keeps the Taptic Engine well within normal operating limits |
+| **Normalized actuation** | Multi-tone amplitudes sum to `1.0`; durations `3.0–40.0 ms` | Prevents driver stalling and keeps clicks crisp |
+| **Frequency clamping** | `60–215 Hz` (tactile/Draw/Mac Haptics); `≤ 2,420 Hz` (Velvet Voice) | Silent low-band feel without harsh high-frequency buzz |
+| **Zero-wear lighting** | `commit: false` + `≥ 0.008` delta throttle + exact restore | Zero SSD/NVRAM wear; restores brightness & Auto-Brightness on exit/signal |
+| **NaN / Inf sanitization** | Every DSP, haptic, and brightness sample checked with `isFinite` | Hardware calls are never fed invalid floating-point values |
+
+## Project structure
+
+| File | Role |
+|---|---|
+| [`VibePADApp.swift`](VibePADApp.swift) | Menu bar `NSStatusItem`, `PeaceIconAnimator`, dual-engine `VibeController`, First-Time Setup, SwiftUI popover (`Trackpad` & `Keyboard Lighting`), `Mac Haptics` meter, `⌥⇧V` hotkey, `SMAppService`, and `SIGTERM`/`SIGINT` cleanup |
+| [`VibeEngine.swift`](VibeEngine.swift) | `MultitouchSupport.framework` bridge, direct-CF actuation, Drop-Bloom, Velvet Voice thread, 4-texture Draw, Live Mic claps, Mac Haptics, and 4-Finger Tap recognizer |
+| [`VibeLightEngine.swift`](VibeLightEngine.swift) | `CoreBrightness.framework` (`KeyboardBrightnessClient`) optical engine with Stevens' gamma curve, 4 modes, Keep Soft Base Glow, and brightness restoration |
+| [`AudioAnalyzer.swift`](AudioAnalyzer.swift) | Single-pass 100 Hz CoreAudio Process Tap + Live Mic input, `0.5 s` noise calibration, Clap/Drop-Bloom/Cinema/Velvet Voice DSP, and zero-polling Call/Output/Ringtone/App Focus monitors |
+| [`VibeUpdater.swift`](VibeUpdater.swift) | On-demand GitHub release checker with `CryptoKit` SHA-256 + `codesign` verification and atomic app swap/relaunch |
+| [`Info.plist`](Info.plist) | Background agent (`LSUIElement = true`), audio/mic usage descriptions, minimum macOS `14.2`, version `4.0.0` |
+| [`build.sh`](build.sh) | Builds Universal (`arm64` + `x86_64`) `VibePAD.app`, compiles `AppIcon.icns` + `Assets.car` from `image.jpeg`, and ad-hoc signs it |
+
+## Star history
+
+<a href="https://star-history.com/#swaypeak/VibePAD&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=swaypeak/VibePAD&type=Date&theme=dark">
+    <img alt="Star history of VibePAD" src="https://api.star-history.com/svg?repos=swaypeak/VibePAD&type=Date">
+  </picture>
+</a>
 
 ## Credits
 
-Created by **SwayPeak** · Built off [`nospeaker`](https://github.com/os6/nospeaker) by **os6** and **shiwang** (MIT License).
+Started from [`os6/nospeaker`](https://github.com/os6/nospeaker)'s `MultitouchSupport.framework` haptic bridge (by **os6** & **shiwang**), and evolved into SwayPeak's dual-engine CoreAudio/vDSP tactile and `CoreBrightness` optical architecture.
+
+## License and attribution
+
+| What | License | What it requires |
+|---|---|---|
+| VibePAD source & releases | [MIT License](LICENSE) (`Copyright (c) 2026 SwayPeak`) | Keep the copyright and permission notice in copies or substantial portions of the Software |
+| Adapted `MultitouchSupport` bridge | [MIT License](LICENSE) (`Copyright (c) 2026 Cody Collier`, [`os6/nospeaker`](https://github.com/os6/nospeaker)) | Keep the upstream copyright and permission notice alongside VibePAD's |
+
+© 2026 SwayPeak. Not affiliated with Apple. MacBook, Force Touch, and CoreAudio are trademarks of Apple Inc.

@@ -1,30 +1,33 @@
 // AudioAnalyzer.swift
-// VibePAD V3 — System Audio Capture (Core Audio Process Taps), 100 Hz (10 ms) vDSP Bass/Beat,
-// IMAX/DualSense Cinema LFE + Active Dialog Gate, Soft "Velvet Voice" Vocal Formant DSP
-// (21.3 ms Phoneme FFT + 512-pt Boersma/Comb Pitch + 12 kHz Order-14 LPC + Ordered F1/F2 <= 2.32 kHz
-// + Onset-Reset Median3 + Warm 1.65–2.35 kHz Airy Consonants), plus Event-Driven App Focus,
-// Call, Output Route, and Ringtone Monitors.
+// VibePAD V4 — Single-Pass 100 Hz CoreAudio + vDSP Acoustic Engine
 //
-// Zero third-party dependencies, zero heap allocations in audio IO & DSP hot paths,
-// zero background polling, closed-popover spectrum bypass, and automatic silence sleep (~2.5 s).
+// Powers BOTH VibeEngine (Force Touch trackpad) and VibeLightEngine (keyboard backlight) from
+// ONE shared 100 Hz DSP pass — zero duplicate audio taps or FFTs:
+// - System Audio Process Taps (Global, App Focus, Ringtone) + CoreAudio Live Mic Input
+// - Live Mic 0.5 s automatic room noise-floor calibration & Clap / Tap-Beat trigger
+// - Rolling ~2.5 s energy-contrast Drop-Bloom detector (synchronized across trackpad & keys)
+// - IMAX/DualSense Cinema LFE + Active Dialog Gate & Velvet Voice 12 kHz LPC/Comb Vocal DSP
+// - Zero third-party dependencies, zero hot-path allocations, strict finite sample scrubbing,
+//   closed-popover spectrum bypass, and automatic silence sleep (~2.5 s).
 
 import Accelerate
 import AppKit
 import AudioToolbox
+import AVFoundation
 import CoreAudio
 import Foundation
 import QuartzCore
 
 // MARK: - Capture & Visualizer Modes
 
-enum CaptureState: Equatable {
+enum CaptureState: Equatable, Sendable {
     case stopped
     case active
     case sleeping
     case error(String)
 }
 
-enum DSPVisualMode: Int {
+enum DSPVisualMode: Int, Sendable {
     case bass = 0
     case lyrics = 1
     case fullSong = 2
@@ -83,7 +86,8 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         var idx = writeIndex
         for i in 0..<count {
-            let s = samples[i]
+            let raw = samples[i]
+            let s: Float = raw.isFinite ? max(-4.0, min(4.0, raw)) : 0
             let pos = idx & mask
             midStorage[pos] = s
             sideStorage[pos] = 0
@@ -93,7 +97,8 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
         writeIndex = idx
         os_unfair_lock_unlock(&lock)
 
-        return sqrtf(sumSq / Float(count))
+        let rms = sqrtf(sumSq / Float(count))
+        return rms.isFinite ? rms : 0
     }
 
     @discardableResult
@@ -106,8 +111,10 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
         if channels >= 2 {
             for f in 0..<frames {
                 let base = f * channels
-                let l = samples[base]
-                let r = samples[base + 1]
+                let rawL = samples[base]
+                let rawR = samples[base + 1]
+                let l: Float = rawL.isFinite ? max(-4.0, min(4.0, rawL)) : 0
+                let r: Float = rawR.isFinite ? max(-4.0, min(4.0, rawR)) : 0
                 let mid = (l + r) * 0.5
                 let side = (l - r) * 0.5
                 let pos = idx & mask
@@ -118,7 +125,8 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
             }
         } else {
             for f in 0..<frames {
-                let s = samples[f]
+                let raw = samples[f]
+                let s: Float = raw.isFinite ? max(-4.0, min(4.0, raw)) : 0
                 let pos = idx & mask
                 midStorage[pos] = s
                 sideStorage[pos] = 0
@@ -129,7 +137,8 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
         writeIndex = idx
         os_unfair_lock_unlock(&lock)
 
-        return sqrtf(sumSq / Float(frames))
+        let rms = sqrtf(sumSq / Float(frames))
+        return rms.isFinite ? rms : 0
     }
 
     @discardableResult
@@ -140,8 +149,10 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         var idx = writeIndex
         for f in 0..<frames {
-            let l = left[f]
-            let r = right[f]
+            let rawL = left[f]
+            let rawR = right[f]
+            let l: Float = rawL.isFinite ? max(-4.0, min(4.0, rawL)) : 0
+            let r: Float = rawR.isFinite ? max(-4.0, min(4.0, rawR)) : 0
             let mid = (l + r) * 0.5
             let side = (l - r) * 0.5
             let pos = idx & mask
@@ -153,7 +164,8 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
         writeIndex = idx
         os_unfair_lock_unlock(&lock)
 
-        return sqrtf(sumSq / Float(frames))
+        let rms = sqrtf(sumSq / Float(frames))
+        return rms.isFinite ? rms : 0
     }
 
     func copyLatest(count: Int, midDest: inout [Float], sideDest: inout [Float], includeSide: Bool) {
@@ -188,7 +200,7 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
 // MARK: - Event-Driven Call Activity Monitor (CoreAudio, Zero Polling)
 
 final class CallActivityMonitor: @unchecked Sendable {
-    var onCallStateChange: ((Bool) -> Void)?
+    var onCallStateChange: (@Sendable (Bool) -> Void)?
 
     private let queue = DispatchQueue(label: "com.vibepad.callmonitor", qos: .utility)
     private var isMonitoring: Bool = false
@@ -351,7 +363,7 @@ final class CallActivityMonitor: @unchecked Sendable {
 // MARK: - Event-Driven Headphone / External Output Route Monitor (CoreAudio, Zero Polling)
 
 final class OutputRouteMonitor: @unchecked Sendable {
-    var onHeadphonesStateChange: ((Bool) -> Void)?
+    var onHeadphonesStateChange: (@Sendable (Bool) -> Void)?
 
     private let queue = DispatchQueue(label: "com.vibepad.outputroute", qos: .utility)
     private var isMonitoring: Bool = false
@@ -573,7 +585,7 @@ final class OutputRouteMonitor: @unchecked Sendable {
 // MARK: - Event-Driven Intrinsic Incoming Ringtone Monitor (Zero Polling)
 
 final class RingtoneMonitor: @unchecked Sendable {
-    var onRingingProcessChange: ((AudioObjectID?) -> Void)?
+    var onRingingProcessChange: (@Sendable (AudioObjectID?) -> Void)?
 
     private static let callBundlePrefixes: [String] = [
         "com.apple.facetime",
@@ -837,7 +849,7 @@ struct AppFocusSnapshot: Equatable, Sendable {
 /// Only listens to processes relevant to the selected `AppFocusTarget` and tears down all
 /// listeners cleanly when App Focus is off, paused, or sleeping.
 final class AppFocusMonitor: @unchecked Sendable {
-    var onFocusChange: ((AppFocusSnapshot) -> Void)?
+    var onFocusChange: (@Sendable (AppFocusSnapshot) -> Void)?
 
     private struct WatchedEntry {
         let objID: AudioObjectID
@@ -1350,10 +1362,10 @@ final class AudioAnalyzer: @unchecked Sendable {
     private static let zeroSpectrum: [Float] = Array(repeating: 0, count: 21)
 
     // Callbacks
-    var onTactileFrame: ((TactileFrame) -> Void)?
-    var onStateChange: ((CaptureState) -> Void)?
+    var onTactileFrame: (@Sendable (TactileFrame) -> Void)?
+    var onStateChange: (@Sendable (CaptureState) -> Void)?
 
-    // Core Audio Tap & Aggregate Device handles
+    // Core Audio Tap & Aggregate Device handles (System Audio mode)
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
@@ -1362,6 +1374,20 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var currentTargetProcessIDs: [AudioObjectID]?
     private var currentTapLabel: String = "VibePAD System Audio Tap"
+
+    // Live Mic Core Audio Input handles (Live Mic mode — zero AVAudioEngine overhead)
+    private var liveMicMode: Bool = false
+    private var micDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var micIOProcID: AudioDeviceIOProcID?
+    private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var micCalibrationEndTime: CFTimeInterval = 0
+    private var micCalibrationSumRMS: Float = 0
+    private var micCalibrationCount: Int = 0
+    private var micNoiseFloorRMS: Float = 0.0012
+    private var micSmoothRMS: Float = 0.002
+    private var prevMicBroadband: Float = 0
+    private var lastClapOnsetTime: CFTimeInterval = 0
+    private var pendingMicClapStrength: Float = 0
 
     // Dual-resolution FFT geometry (zero allocations per tick):
     // - 2048-pt (42.6 ms, 23.4 Hz/bin): ultra-sharp sub-bass & fine HPS/Harmonic-Comb vocal pitch
@@ -1481,6 +1507,14 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var smoothRingtoneCentroid: Float = 0.5
     private var visualBars: [Float] = Array(repeating: 0, count: 21)
 
+    // V4 Drop-Bloom (~2.5 s rolling contrast) & Mid-Harmony state (touched only on dspQueue)
+    private var midAgcPeak: Float = 0.025
+    private var shortDropEnergy: Float = 0.0
+    private var longDropBaseline: Float = 0.25
+    private var dropBloomValue: Float = 0.0
+    private var dropWarmupFrames: Int = 0
+    private var lastDropBloomTime: CFTimeInterval = 0
+
     init() {
         let half2048 = fftSize / 2
         let half1024 = vocalFFTSize / 2
@@ -1560,10 +1594,61 @@ final class AudioAnalyzer: @unchecked Sendable {
         os_unfair_lock_unlock(&stateLock)
     }
 
+    /// Lightweight first-launch permission probe: triggers macOS's "System Audio Recording Only" prompt
+    /// (if not yet decided) and immediately releases the probe tap without keeping any audio device open.
+    static func probeSystemAudioPermission() -> (granted: Bool, message: String?) {
+        guard #available(macOS 14.2, *) else {
+            return (false, "macOS 14.2+ required for driverless audio capture.")
+        }
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.name = "VibePAD Permission Check"
+        desc.uuid = UUID()
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+
+        var probeID = AudioObjectID(kAudioObjectUnknown)
+        let status = AudioHardwareCreateProcessTap(desc, &probeID)
+        if status == noErr, probeID != kAudioObjectUnknown {
+            _ = AudioHardwareDestroyProcessTap(probeID)
+            return (true, nil)
+        }
+        return (
+            false,
+            "On first launch, allow System Audio Recording Only when prompted by macOS so VibePAD can analyze playing media locally. No audio is ever recorded or sent anywhere."
+        )
+    }
+
     func start(targetProcessIDs: [AudioObjectID]? = nil, tapLabel: String = "VibePAD System Audio Tap") {
         let idsCopy = targetProcessIDs
         dspQueue.async { [weak self] in
             self?.startInternal(targetProcessIDs: idsCopy, tapLabel: tapLabel)
+        }
+    }
+
+    /// Starts real-time CoreAudio Live Mic input with automatic 0.5 s room noise-floor calibration
+    /// and Clap / Tap-Beat trigger detection. Automatically requests macOS microphone permission if needed.
+    func startLiveMic() {
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch auth {
+        case .authorized:
+            dspQueue.async { [weak self] in
+                self?.startLiveMicInternal()
+            }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                guard let self else { return }
+                if granted {
+                    self.dspQueue.async {
+                        self.startLiveMicInternal()
+                    }
+                } else {
+                    self.emitState(.error("Microphone permission required for Live Mic. Enable VibePAD in System Settings → Privacy & Security → Microphone."))
+                }
+            }
+        case .denied, .restricted:
+            emitState(.error("Microphone permission required for Live Mic. Enable VibePAD in System Settings → Privacy & Security → Microphone."))
+        @unknown default:
+            emitState(.error("Microphone access unavailable on this Mac."))
         }
     }
 
@@ -1575,6 +1660,7 @@ final class AudioAnalyzer: @unchecked Sendable {
 
     private func startInternal(targetProcessIDs: [AudioObjectID]?, tapLabel: String) {
         stopInternal(notifyStopped: false)
+        liveMicMode = false
         currentTargetProcessIDs = targetProcessIDs
         currentTapLabel = tapLabel
 
@@ -1601,21 +1687,171 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
     }
 
+    private func startLiveMicInternal() {
+        stopInternal(notifyStopped: false)
+        liveMicMode = true
+        currentTargetProcessIDs = nil
+        currentTapLabel = "VibePAD Live Mic"
+
+        do {
+            try setupCoreAudioLiveMic()
+            resetDSPState()
+
+            let now = CACurrentMediaTime()
+            os_unfair_lock_lock(&stateLock)
+            isRunning = true
+            isSleeping = false
+            lastNonSilentTime = now
+            latestInputRMS = 0
+            micCalibrationEndTime = now + 0.50
+            micCalibrationSumRMS = 0
+            micCalibrationCount = 0
+            micNoiseFloorRMS = silenceThresholdRMS
+            micSmoothRMS = silenceThresholdRMS * 1.5
+            pendingMicClapStrength = 0
+            os_unfair_lock_unlock(&stateLock)
+
+            startTickTimer()
+            emitState(.active)
+        } catch {
+            stopInternal(notifyStopped: false)
+            emitState(.error(error.localizedDescription))
+        }
+    }
+
     private func stopInternal(notifyStopped: Bool) {
         os_unfair_lock_lock(&stateLock)
         isRunning = false
         isSleeping = false
+        pendingMicClapStrength = 0
         os_unfair_lock_unlock(&stateLock)
 
         stopTickTimer()
         removeDefaultOutputListener()
+        removeDefaultInputListener()
         teardownCoreAudioTap()
+        teardownCoreAudioLiveMic()
         ringBuffer.clear()
+        liveMicMode = false
         currentTargetProcessIDs = nil
 
         if notifyStopped {
             emitState(.stopped)
         }
+    }
+
+    // MARK: - Core Audio Live Mic Input Setup (Auto-Rebinds on AirPods / Mic Switch)
+
+    private func setupCoreAudioLiveMic() throws {
+        var devID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
+        guard status == noErr, devID != kAudioObjectUnknown else {
+            throw NSError(
+                domain: "VibePAD.Audio",
+                code: Int(status),
+                userInfo: [NSLocalizedDescriptionKey: "No microphone input device detected."]
+            )
+        }
+
+        // Read hardware sample rate safely
+        var inputASBD = AudioStreamBasicDescription()
+        var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var asbdAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(devID, &asbdAddr, 0, nil, &asbdSize, &inputASBD) == noErr,
+           inputASBD.mSampleRate > 8000 {
+            self.sampleRate = inputASBD.mSampleRate
+        } else {
+            var nomSR: Float64 = 48_000.0
+            var srSize = UInt32(MemoryLayout<Float64>.size)
+            var srAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectGetPropertyData(devID, &srAddr, 0, nil, &srSize, &nomSR) == noErr, nomSR > 8000 {
+                self.sampleRate = nomSR
+            } else {
+                self.sampleRate = 48_000.0
+            }
+        }
+
+        var createdIOProc: AudioDeviceIOProcID?
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProc, devID, nil) { [weak self] _, inInputData, _, _, _ in
+            self?.handleAudioIOBuffer(inInputData)
+        }
+        guard ioStatus == noErr, let createdIOProc else {
+            throw NSError(
+                domain: "VibePAD.Audio",
+                code: Int(ioStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to open microphone input (OSStatus \(ioStatus))."]
+            )
+        }
+
+        self.micDeviceID = devID
+        self.micIOProcID = createdIOProc
+
+        let startStatus = AudioDeviceStart(devID, createdIOProc)
+        guard startStatus == noErr else {
+            throw NSError(
+                domain: "VibePAD.Audio",
+                code: Int(startStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to start Live Mic capture (OSStatus \(startStatus))."]
+            )
+        }
+
+        installDefaultInputListener()
+    }
+
+    private func teardownCoreAudioLiveMic() {
+        if micDeviceID != kAudioObjectUnknown, let proc = micIOProcID {
+            _ = AudioDeviceStop(micDeviceID, proc)
+            _ = AudioDeviceDestroyIOProcID(micDeviceID, proc)
+        }
+        micIOProcID = nil
+        micDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    private func installDefaultInputListener() {
+        removeDefaultInputListener()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.dspQueue.async {
+                os_unfair_lock_lock(&self.stateLock)
+                let running = self.isRunning
+                os_unfair_lock_unlock(&self.stateLock)
+                if running && self.liveMicMode {
+                    self.startLiveMicInternal()
+                }
+            }
+        }
+        defaultInputListenerBlock = block
+        _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, dspQueue, block)
+    }
+
+    private func removeDefaultInputListener() {
+        guard let block = defaultInputListenerBlock else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, dspQueue, block)
+        defaultInputListenerBlock = nil
     }
 
     // MARK: - Core Audio Process Tap Setup (Stereo Global, App Focus Mixdown, or Ringtone Tap)
@@ -1641,7 +1877,7 @@ final class AudioAnalyzer: @unchecked Sendable {
                 domain: "VibePAD.Audio",
                 code: Int(tapStatus),
                 userInfo: [
-                    NSLocalizedDescriptionKey: "Audio capture permission required (OSStatus \(tapStatus)). Enable VibePAD in System Settings → Privacy & Security → System Audio Recording Only."
+                    NSLocalizedDescriptionKey: "On first launch, allow System Audio Recording Only when prompted by macOS so VibePAD can analyze playing media locally. No audio is ever recorded or sent anywhere."
                 ]
             )
         }
@@ -1852,14 +2088,53 @@ final class AudioAnalyzer: @unchecked Sendable {
 
         os_unfair_lock_lock(&stateLock)
         latestInputRMS = blockRMS
-        if isSleeping {
-            if blockRMS >= wakeThresholdRMS {
+        let isMic = liveMicMode
+
+        if isMic {
+            if now < micCalibrationEndTime {
+                // 0.50 s automatic room noise-floor calibration (ignores fan / AC drone)
+                micCalibrationSumRMS += blockRMS
+                micCalibrationCount += 1
+                let avgFloor = micCalibrationSumRMS / Float(max(1, micCalibrationCount))
+                micNoiseFloorRMS = max(silenceThresholdRMS, min(0.08, avgFloor))
+                micSmoothRMS = micNoiseFloorRMS
                 lastNonSilentTime = now
-                isSleeping = false
-                shouldWake = true
+            } else {
+                let effectiveSilence = max(silenceThresholdRMS, micNoiseFloorRMS * 1.45)
+                let effectiveWake = max(wakeThresholdRMS, micNoiseFloorRMS * 1.70)
+
+                // Fast RMS transient detector for sharp Claps / Snaps / Desk Taps
+                let clapBaseline = max(micNoiseFloorRMS * 3.8, micSmoothRMS * 2.45)
+                if blockRMS > max(0.022, clapBaseline) && (now - lastClapOnsetTime) > 0.14 {
+                    let ratio = blockRMS / max(0.008, clapBaseline)
+                    let strength = min(1.0, max(0.35, (ratio - 0.85) * 0.65))
+                    pendingMicClapStrength = max(pendingMicClapStrength, strength)
+                }
+
+                // Slow tracking smooth RMS (follows steady room ambience without swallowing claps)
+                let smoothAlpha: Float = blockRMS > micSmoothRMS ? 0.12 : 0.04
+                micSmoothRMS += (blockRMS - micSmoothRMS) * smoothAlpha
+
+                if isSleeping {
+                    if blockRMS >= effectiveWake {
+                        lastNonSilentTime = now
+                        isSleeping = false
+                        shouldWake = true
+                    }
+                } else if blockRMS >= effectiveSilence {
+                    lastNonSilentTime = now
+                }
             }
-        } else if blockRMS >= silenceThresholdRMS {
-            lastNonSilentTime = now
+        } else {
+            if isSleeping {
+                if blockRMS >= wakeThresholdRMS {
+                    lastNonSilentTime = now
+                    isSleeping = false
+                    shouldWake = true
+                }
+            } else if blockRMS >= silenceThresholdRMS {
+                lastNonSilentTime = now
+            }
         }
         os_unfair_lock_unlock(&stateLock)
 
@@ -1929,6 +2204,14 @@ final class AudioAnalyzer: @unchecked Sendable {
         medF3.reset(2650.0)
         wasVoicedPrev = false
         smoothRingtoneCentroid = 0.5
+        midAgcPeak = 0.025
+        shortDropEnergy = 0.0
+        longDropBaseline = 0.25
+        dropBloomValue = 0.0
+        dropWarmupFrames = 0
+        lastDropBloomTime = 0
+        prevMicBroadband = 0
+        lastClapOnsetTime = 0
         for i in 0..<visualBars.count { visualBars[i] = 0 }
     }
 
@@ -2237,24 +2520,29 @@ final class AudioAnalyzer: @unchecked Sendable {
         sampleRate sr: Double,
         now: CFTimeInterval,
         vocalMode: Bool,
-        cinemaMode: Bool = false
+        cinemaMode: Bool = false,
+        liveMic: Bool = false,
+        pendingClap: Float = 0
     ) -> TactileFrame {
         guard mid2048.count >= fftSize, side2048.count >= fftSize else {
-            return TactileFrame(isSilent: true)
+            return TactileFrame(isLiveMic: liveMic, isSilent: true)
         }
         self.sampleRate = sr
         var rmsSq: Float = 0
         let latestStart = fftSize - 512
         for i in 0..<fftSize {
-            let m = mid2048[i]
+            let rawM = mid2048[i]
+            let rawS = side2048[i]
+            let m: Float = rawM.isFinite ? max(-4.0, min(4.0, rawM)) : 0
+            let s: Float = rawS.isFinite ? max(-4.0, min(4.0, rawS)) : 0
             timeBuffer[i] = m
-            sideTimeBuffer[i] = side2048[i]
+            sideTimeBuffer[i] = s
             if i >= latestStart { rmsSq += m * m }
         }
         let rms = sqrtf(rmsSq / 512.0)
-        if rms < silenceThresholdRMS * 0.65 {
+        if !rms.isFinite || rms < silenceThresholdRMS * 0.65 {
             wasVoicedPrev = false
-            return TactileFrame(isSilent: true)
+            return TactileFrame(isLiveMic: liveMic, isSilent: true)
         }
         let visMode: DSPVisualMode = cinemaMode ? .cinema : (vocalMode ? .lyrics : .bass)
         return computeTactileFrame(
@@ -2262,6 +2550,8 @@ final class AudioAnalyzer: @unchecked Sendable {
             runVocalDSP: vocalMode,
             runCinemaDSP: cinemaMode,
             runRingtoneDSP: false,
+            isLiveMic: liveMic,
+            pendingClap: pendingClap,
             currentVisual: visMode,
             computeSpectrum: false
         )
@@ -2272,6 +2562,9 @@ final class AudioAnalyzer: @unchecked Sendable {
 
         os_unfair_lock_lock(&stateLock)
         let running = isRunning
+        let isMic = liveMicMode
+        let calibrating = isMic && (now < micCalibrationEndTime)
+        let floorRMS = isMic ? max(silenceThresholdRMS, micNoiseFloorRMS * 1.45) : silenceThresholdRMS
         let silentDuration = now - lastNonSilentTime
         let currentRMS = latestInputRMS
         let runVocalDSP = vocalModeEnabled
@@ -2279,23 +2572,31 @@ final class AudioAnalyzer: @unchecked Sendable {
         let runRingtoneDSP = ringtoneModeEnabled
         let currentVisual = visualMode
         let wantSpectrum = spectrumEnabled
-        if running && !isSleeping && silentDuration >= silenceSleepDelay {
+        let latchedClap = pendingMicClapStrength
+        pendingMicClapStrength = 0
+
+        if running && !calibrating && !isSleeping && silentDuration >= silenceSleepDelay {
             isSleeping = true
             os_unfair_lock_unlock(&stateLock)
 
             stopTickTimer()
             for i in 0..<visualBars.count { visualBars[i] = 0 }
             wasVoicedPrev = false
-            onTactileFrame?(TactileFrame(spectrum: Self.zeroSpectrum, isSilent: true))
+            onTactileFrame?(TactileFrame(isLiveMic: isMic, spectrum: Self.zeroSpectrum, isSilent: true))
             emitState(.sleeping)
             return
         }
         os_unfair_lock_unlock(&stateLock)
         guard running else { return }
 
-        if currentRMS < silenceThresholdRMS * 0.65 && silentDuration > 0.35 {
+        if calibrating {
+            onTactileFrame?(TactileFrame(isLiveMic: true, isCalibratingMic: true, spectrum: Self.zeroSpectrum, isSilent: true))
+            return
+        }
+
+        if currentRMS < floorRMS * 0.65 && silentDuration > 0.35 && latchedClap <= 0.05 {
             wasVoicedPrev = false
-            var quiet = TactileFrame(spectrum: Self.zeroSpectrum, isSilent: true)
+            var quiet = TactileFrame(isLiveMic: isMic, spectrum: Self.zeroSpectrum, isSilent: true)
             if wantSpectrum {
                 for i in 0..<visualBars.count { visualBars[i] *= 0.78 }
                 quiet.spectrum = visualBars
@@ -2311,6 +2612,8 @@ final class AudioAnalyzer: @unchecked Sendable {
             runVocalDSP: runVocalDSP,
             runCinemaDSP: runCinemaDSP,
             runRingtoneDSP: runRingtoneDSP,
+            isLiveMic: isMic,
+            pendingClap: latchedClap,
             currentVisual: currentVisual,
             computeSpectrum: wantSpectrum
         )
@@ -2322,6 +2625,8 @@ final class AudioAnalyzer: @unchecked Sendable {
         runVocalDSP: Bool,
         runCinemaDSP: Bool,
         runRingtoneDSP: Bool,
+        isLiveMic: Bool,
+        pendingClap: Float,
         currentVisual: DSPVisualMode,
         computeSpectrum: Bool
     ) -> TactileFrame {
@@ -2395,20 +2700,29 @@ final class AudioAnalyzer: @unchecked Sendable {
             }
 
             var frame = TactileFrame(spectrum: computeSpectrum ? visualBars : Self.zeroSpectrum, isSilent: false)
-            frame.ringtoneEnergy = ringNorm
-            frame.ringtoneCentroidNorm = smoothRingtoneCentroid
-            frame.ringtoneOnset = ringOnset
+            frame.ringtoneEnergy = vibeSanitizeFloat(ringNorm, min: 0, max: 1)
+            frame.ringtoneCentroidNorm = vibeSanitizeFloat(smoothRingtoneCentroid, min: 0, max: 1, fallback: 0.5)
+            frame.ringtoneOnset = vibeSanitizeFloat(ringOnset, min: 0, max: 1)
             return frame
         }
 
-        // 3. Low-end & rhythmic bands (Mid channel)
+        // 3. Low-end, rhythmic, mid-harmony, Drop-Bloom & Live Mic Clap bands (Single-Pass Mid channel)
         let subRange    = binRange(28, 86)
         let kickRange   = binRange(86, 175)
         let rhythmRange = binRange(175, 420)
+        let midRange    = binRange(240, 2200)
 
         let rawSub    = bandRMS(magnitudes, subRange) * 2.15
         let rawKick   = bandRMS(magnitudes, kickRange) * 2.00
         let rawRhythm = bandRMS(magnitudes, rhythmRange) * 1.50
+        let rawMid    = bandRMS(magnitudes, midRange) * 1.75
+
+        if rawMid > midAgcPeak {
+            midAgcPeak += (rawMid - midAgcPeak) * 0.10
+        } else {
+            midAgcPeak = max(0.014, midAgcPeak * 0.9965)
+        }
+        let midHarmonyNorm = min(1.0, rawMid / max(midAgcPeak, 0.014))
 
         let bassRange = binRange(32, 165)
         var weightedFreq = 0.0
@@ -2458,6 +2772,44 @@ final class AudioAnalyzer: @unchecked Sendable {
            rhythmNorm > rhythmAvg * 1.28 || (rhythmDelta > 0.11 && rhythmNorm > 0.28) {
             rhythmOnset = min(1.0, (rhythmNorm - rhythmAvg * 0.65) * 1.52 + rhythmDelta * 0.78)
             lastRhythmOnsetTime = now
+        }
+
+        // 3a. V4 Rolling ~2.5 s Energy-Contrast Drop-Bloom Detector (synchronized across VibeEngine + VibeLightEngine)
+        let macroEnergy = min(1.0, subNorm * 0.48 + kickNorm * 0.36 + midHarmonyNorm * 0.16)
+        shortDropEnergy += (macroEnergy - shortDropEnergy) * 0.12
+        longDropBaseline += (macroEnergy - longDropBaseline) * 0.004 // ~2.5 s rolling window at 100 Hz
+        dropWarmupFrames = min(120, dropWarmupFrames + 1)
+
+        if dropWarmupFrames >= 55,
+           (now - lastDropBloomTime) > 1.35,
+           shortDropEnergy > 0.44,
+           shortDropEnergy > max(0.08, longDropBaseline) * 1.68,
+           (kickOnset > 0.22 || subNorm > 0.54) {
+            let ratio = shortDropEnergy / max(0.08, longDropBaseline)
+            dropBloomValue = min(1.0, max(0.45, (ratio - 1.50) * 0.92))
+            lastDropBloomTime = now
+        } else {
+            dropBloomValue *= expf(-0.010 / 0.45)
+            if dropBloomValue < 0.005 { dropBloomValue = 0 }
+        }
+
+        // 3a-mic. Live Mic Broadband Clap / Snap / Desk-Tap Trigger
+        var clapOnset: Float = 0
+        if isLiveMic {
+            let broadbandRaw = bandRMS(magnitudes, binRange(250, 4500)) * 2.2
+            let broadbandNorm = min(1.0, broadbandRaw / max(midAgcPeak, 0.012))
+            let broadbandDelta = max(0, broadbandNorm - prevMicBroadband)
+            prevMicBroadband = broadbandNorm
+
+            if (now - lastClapOnsetTime) > 0.14 {
+                if pendingClap >= 0.30 && (broadbandDelta > 0.10 || broadbandNorm > 0.38) {
+                    clapOnset = min(1.0, max(pendingClap, broadbandDelta * 1.35))
+                    lastClapOnsetTime = now
+                } else if broadbandDelta > 0.34 && broadbandNorm > 0.52 {
+                    clapOnset = min(1.0, broadbandDelta * 1.45)
+                    lastClapOnsetTime = now
+                }
+            }
         }
 
         // 3b. CINEMA IMAX / DUALSENSE ENGINE (Cinema Mode ONLY — Zero Heap Allocations)
@@ -3005,28 +3357,33 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
 
         let frame = TactileFrame(
-            subBass: subNorm,
-            kickEnergy: kickNorm,
-            rhythmEnergy: rhythmNorm,
-            kickOnset: kickOnset,
-            rhythmOnset: rhythmOnset,
-            bassCentroidHz: smoothCentroidHz,
-            cinemaLFE: cinemaLFENorm,
-            cinemaImpact: cinemaImpactNorm,
-            cinemaDialogMask: cinemaDialogMaskOut,
-            vocalEnergy: vocalNorm,
-            syllableOnset: syllableOnset,
-            vocalTonality: vocalTonality,
-            vocalPitchHz: trackedF0,
+            subBass: vibeSanitizeFloat(subNorm, min: 0, max: 1),
+            kickEnergy: vibeSanitizeFloat(kickNorm, min: 0, max: 1),
+            rhythmEnergy: vibeSanitizeFloat(rhythmNorm, min: 0, max: 1),
+            midHarmony: vibeSanitizeFloat(midHarmonyNorm, min: 0, max: 1),
+            kickOnset: vibeSanitizeFloat(kickOnset, min: 0, max: 1),
+            rhythmOnset: vibeSanitizeFloat(rhythmOnset, min: 0, max: 1),
+            bassCentroidHz: vibeSanitizeDouble(smoothCentroidHz, min: 30, max: 220, fallback: 78),
+            dropBloom: vibeSanitizeFloat(dropBloomValue, min: 0, max: 1),
+            clapOnset: vibeSanitizeFloat(clapOnset, min: 0, max: 1),
+            isLiveMic: isLiveMic,
+            isCalibratingMic: false,
+            cinemaLFE: vibeSanitizeFloat(cinemaLFENorm, min: 0, max: 1),
+            cinemaImpact: vibeSanitizeFloat(cinemaImpactNorm, min: 0, max: 1),
+            cinemaDialogMask: vibeSanitizeFloat(cinemaDialogMaskOut, min: 0, max: 1, fallback: 1),
+            vocalEnergy: vibeSanitizeFloat(vocalNorm, min: 0, max: 1),
+            syllableOnset: vibeSanitizeFloat(syllableOnset, min: 0, max: 1),
+            vocalTonality: vibeSanitizeFloat(vocalTonality, min: 0, max: 1),
+            vocalPitchHz: vibeSanitizeDouble(trackedF0, min: 85, max: 390, fallback: 165),
             isVoiced: isVoiced,
-            consonantEnergy: consonantEnergy,
-            consonantHz: consonantHz,
-            f1Hz: trackedF1,
-            f2Hz: trackedF2,
-            f3Hz: trackedF3,
-            f1Amp: outF1Amp,
-            f2Amp: outF2Amp,
-            f3Amp: outF3Amp,
+            consonantEnergy: vibeSanitizeFloat(consonantEnergy, min: 0, max: 1),
+            consonantHz: vibeSanitizeDouble(consonantHz, min: 1650, max: 2380, fallback: 2050),
+            f1Hz: vibeSanitizeDouble(trackedF1, min: 235, max: 950, fallback: 500),
+            f2Hz: vibeSanitizeDouble(trackedF2, min: 620, max: 2320, fallback: 1550),
+            f3Hz: vibeSanitizeDouble(trackedF3, min: 1750, max: 2400, fallback: 2350),
+            f1Amp: vibeSanitizeFloat(outF1Amp, min: 0, max: 1, fallback: 0.55),
+            f2Amp: vibeSanitizeFloat(outF2Amp, min: 0, max: 1, fallback: 0.45),
+            f3Amp: vibeSanitizeFloat(outF3Amp, min: 0, max: 1, fallback: 0),
             ringtoneEnergy: 0,
             ringtoneCentroidNorm: 0.5,
             ringtoneOnset: 0,

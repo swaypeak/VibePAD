@@ -21,9 +21,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.0.0</string>
+    <string>4.0.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>9</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key>
@@ -31,7 +31,9 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>VibePAD listens to your playing system audio locally in real time to drive musical bass and beat vibrations on your Force Touch trackpad. No audio is ever recorded or sent anywhere.</string>
+    <string>Allow System Audio Recording Only so VibePAD can analyze playing media locally in real time to drive trackpad haptics and keyboard lighting. No audio is ever recorded or sent anywhere.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>VibePAD optionally uses your microphone in Live Mic mode to sync trackpad haptics and keyboard lighting to room music, claps, and live audio locally. No audio is ever recorded or sent anywhere.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticTermination</key>

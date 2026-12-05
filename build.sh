@@ -13,8 +13,10 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 MIN_MACOS="14.2"
 
 SOURCES=(
-    "$ROOT_DIR/HapticEngine.swift"
+    "$ROOT_DIR/VibeEngine.swift"
+    "$ROOT_DIR/VibeLightEngine.swift"
     "$ROOT_DIR/AudioAnalyzer.swift"
+    "$ROOT_DIR/VibeUpdater.swift"
     "$ROOT_DIR/VibePADApp.swift"
 )
 
@@ -23,6 +25,7 @@ FRAMEWORKS=(
     -framework SwiftUI
     -framework CoreAudio
     -framework AudioToolbox
+    -framework AVFoundation
     -framework Accelerate
     -framework Carbon
     -framework ServiceManagement
