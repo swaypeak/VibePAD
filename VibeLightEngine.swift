@@ -135,6 +135,8 @@ final class VibeLightEngine: @unchecked Sendable {
     // Animations use commit:false while actively modulating (keeping KeyboardBacklightCurve 100% intact),
     // and teardown/idle ALWAYS clears KeyboardBacklightABSuspend = false and restores full native ALS!
     private var userTargetBrightness: Float = 0.75
+    private var preSleepBrightness: Float = -1.0
+    private var isSystemOrDisplayAsleep: Bool = false
     private var ownsAnimation: Bool = false
     private var isActivelyModulating: Bool = false
     private var idleDimSuspendedByUs: Bool = false
@@ -511,6 +513,11 @@ final class VibeLightEngine: @unchecked Sendable {
         let now = CACurrentMediaTime()
 
         os_unfair_lock_lock(&lock)
+        if isSystemOrDisplayAsleep && clamped <= 0.02 {
+            // Ignore macOS's sleep-induced backlight shutoff so we never clobber userTargetBrightness to 0!
+            os_unfair_lock_unlock(&lock)
+            return
+        }
         if isEchoOfRecentSelfWriteLocked(clamped, now: now) {
             os_unfair_lock_unlock(&lock)
             return
@@ -632,9 +639,11 @@ final class VibeLightEngine: @unchecked Sendable {
         }()
 
         os_unfair_lock_lock(&lock)
-        userTargetBrightness = liveHw
-        smoothOpticalOut = liveHw
-        _liveLevel = liveHw
+        // Guard against transient 0.0 read right after wake before corebrightnessd finishes restoring backlight
+        let effectiveTarget = (liveHw <= 0.02 && !liveSupp && fallbackB > 0.02) ? fallbackB : liveHw
+        userTargetBrightness = effectiveTarget
+        smoothOpticalOut = effectiveTarget
+        _liveLevel = effectiveTarget
         ambientSuppressed = liveSupp
         ownsAnimation = true
         isActivelyModulating = false
@@ -644,6 +653,90 @@ final class VibeLightEngine: @unchecked Sendable {
         lastHardwareSendTime = 0
         opticalPeakTracker = 0.42
         os_unfair_lock_unlock(&lock)
+    }
+
+    /// Sleep / Display-Off safe teardown:
+    /// - Stops Calm Breath and releases animation ownership WITHOUT writing `0.0` or cycling Auto-Brightness
+    ///   while the display/system is asleep.
+    /// - Preserves `preSleepBrightness` so macOS's sleep-time shutoff (`0.0`) never clobbers the user's brightness.
+    /// - Clears `KeyboardBacklightABSuspend` and restores native idle dimming so macOS owns sleep/wake 100%.
+    func handleSystemOrDisplaySleep() {
+        stopCalmBreathLoop()
+
+        hardwareLock.lock()
+
+        os_unfair_lock_lock(&lock)
+        let avail = hardwareAvailable
+        let wasOwning = ownsAnimation
+        let kbID = keyboardID
+        if !isSystemOrDisplayAsleep {
+            if userTargetBrightness > 0.02 {
+                preSleepBrightness = userTargetBrightness
+            }
+            isSystemOrDisplayAsleep = true
+        }
+        ownsAnimation = false
+        isActivelyModulating = false
+        idleDimSuspendedByUs = false
+        hasSettledIdle = true
+        lastSentBrightness = -1.0
+        lastHardwareSendTime = 0
+        subEnvelope = 0
+        midEnvelope = 0
+        kickEnvelope = 0
+        beatEnvelope = 0
+        vocalEnvelope = 0
+        bloomEnvelope = 0
+        clapEnvelope = 0
+        opticalPeakTracker = 0.42
+        _liveDropBloom = 0
+        clearSelfWriteRingLocked()
+        os_unfair_lock_unlock(&lock)
+
+        if avail, wasOwning, let obj = clientObject {
+            if readAutoBrightnessSuspendedUnsafe(keyboardID: kbID) {
+                clearAutoBrightnessSuspendLocked(keyboardID: kbID)
+            }
+            if let sSusp = selSuspendIdleDimming, let fSusp = impSuspendIdleDimming {
+                _ = fSusp(obj, sSusp, false, kbID)
+            }
+        }
+
+        hardwareLock.unlock()
+    }
+
+    /// Wake / Display-On recovery:
+    /// - Clears the sleep guard WITHOUT sending any XPC writes during macOS's wake transition
+    ///   (writing `setBrightness` or toggling `ABSuspend` before `corebrightnessd` receives `User activity 1`
+    ///   can prevent macOS from waking the keyboard out of Idle Dim!).
+    /// - Passively syncs the settled hardware brightness 450 ms after wake (read-only).
+    func handleSystemOrDisplayWake() {
+        hardwareLock.lock()
+
+        os_unfair_lock_lock(&lock)
+        let wasAsleep = isSystemOrDisplayAsleep
+        isSystemOrDisplayAsleep = false
+        preSleepBrightness = -1.0
+        let avail = hardwareAvailable
+        os_unfair_lock_unlock(&lock)
+
+        hardwareLock.unlock()
+
+        // Passively read the settled hardware brightness 450 ms after wake (zero hardware writes!)
+        if wasAsleep && avail {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self else { return }
+                os_unfair_lock_lock(&self.lock)
+                let stillAsleep = self.isSystemOrDisplayAsleep
+                os_unfair_lock_unlock(&self.lock)
+                guard !stillAsleep else { return }
+                guard let liveHw = self.syncFromHardwareIfIdle() else { return }
+                os_unfair_lock_lock(&self.lock)
+                let cb = self.onExternalBrightnessChange
+                os_unfair_lock_unlock(&self.lock)
+                cb?(liveHw)
+            }
+        }
     }
 
     /// Completely hands keyboard backlight control back to macOS native mode:
@@ -729,6 +822,8 @@ final class VibeLightEngine: @unchecked Sendable {
         let owned = ownsAnimation
         let avail = hardwareAvailable
         let kbID = keyboardID
+        let wasModulating = isActivelyModulating
+        let wasIdleDimSuspended = idleDimSuspendedByUs
         let targetB = vibeSanitizeFloat(userTargetBrightness, min: 0.0, max: 1.0)
         isActivelyModulating = false
         idleDimSuspendedByUs = false
@@ -743,12 +838,17 @@ final class VibeLightEngine: @unchecked Sendable {
         smoothOpticalOut = targetB
         _liveLevel = targetB
         _liveDropBloom = 0
-        lastSentBrightness = targetB
-        lastHardwareSendTime = CACurrentMediaTime()
-        recordSelfWriteLocked(targetB, now: lastHardwareSendTime)
+        if wasModulating || wasIdleDimSuspended {
+            lastSentBrightness = targetB
+            lastHardwareSendTime = CACurrentMediaTime()
+            recordSelfWriteLocked(targetB, now: lastHardwareSendTime)
+        }
         os_unfair_lock_unlock(&lock)
 
         guard owned, avail else { return }
+        // Only write to CoreBrightness if we actually modulated or suspended idle dimming / ALS!
+        // Never send gratuitous setBrightness(commit:false) writes when already idle (e.g. right after display wake).
+        guard wasModulating || wasIdleDimSuspended || readAutoBrightnessSuspendedUnsafe(keyboardID: kbID) else { return }
         // Glide cleanly back to full brightness, clear KeyboardBacklightABSuspend, and restore idle dimming!
         performNativeMacOSHandbackLocked(
             restoreTarget: targetB,

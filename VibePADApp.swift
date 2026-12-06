@@ -1574,6 +1574,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 self.isSystemAsleep = true
                 self.vibeEngine.setFourFingerTapEnabled(false)
+                self.vibeLightEngine.handleSystemOrDisplaySleep()
                 self.syncMacHapticsMonitor()
                 self.reconcileEngineState()
             }
@@ -1588,6 +1589,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 self.isSystemAsleep = false
                 self.isScreenAsleep = false
+                self.vibeLightEngine.handleSystemOrDisplayWake()
                 self.syncFourFingerTapListener()
                 self.syncMacHapticsMonitor()
                 self.vibeEngine.triggerVelvetFadeIn()
@@ -1603,6 +1605,7 @@ final class VibeController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isScreenAsleep = true
+                self.vibeLightEngine.handleSystemOrDisplaySleep()
                 self.reconcileEngineState()
             }
         }
@@ -1615,6 +1618,7 @@ final class VibeController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isScreenAsleep = false
+                self.vibeLightEngine.handleSystemOrDisplayWake()
                 self.reconcileEngineState()
             }
         }
@@ -1671,7 +1675,6 @@ final class VibeController: ObservableObject {
                       !self.isPausedForCall,
                       !self.isPausedForLowPower,
                       !self.isSystemAsleep,
-                      !self.isDrawMode,
                       !self.isRingtoneSyncActive else { return }
                 self.vibeEngine.playMacHaptic(kind, intensity: Float(self.macHapticsIntensity))
             }
@@ -1832,7 +1835,9 @@ final class VibeController: ObservableObject {
                     keyboardLiveLevel = Float(keyboardBrightness)
                 }
             } else {
-                vibeLightEngine.releaseAndRestore(animated: true)
+                if !isSystemAsleep && !isScreenAsleep {
+                    vibeLightEngine.releaseAndRestore(animated: true)
+                }
                 keyboardLiveLevel = Float(keyboardBrightness)
                 keyboardDropBloom = 0
             }
