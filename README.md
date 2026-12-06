@@ -157,14 +157,7 @@ cp -R build/VibePAD.app /Applications/
 | [`Info.plist`](Info.plist) | Background agent (`LSUIElement = true`), audio/mic usage descriptions, minimum macOS `14.2`, version `4.0.0` |
 | [`build.sh`](build.sh) | Builds Universal (`arm64` + `x86_64`) `VibePAD.app`, compiles `AppIcon.icns` + `Assets.car` from `image.jpeg`, and ad-hoc signs it |
 
-## Star history
 
-<a href="https://star-history.com/#swaypeak/VibePAD&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=swaypeak/VibePAD&type=Date&theme=dark">
-    <img alt="Star history of VibePAD" src="https://api.star-history.com/svg?repos=swaypeak/VibePAD&type=Date">
-  </picture>
-</a>
 
 ## Credits
 
