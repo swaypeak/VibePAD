@@ -1140,7 +1140,7 @@ final class VibeController: ObservableObject {
     }
 
     var isWaitingForFocusedApp: Bool {
-        !liveMicEnabled && shouldRunMusicSync && appFocusEnabled && appFocusSnapshot.processIDs.isEmpty
+        !liveMicEnabled && (shouldRunMusicSync || shouldRunKeyboardAudio) && appFocusEnabled && appFocusSnapshot.processIDs.isEmpty
     }
 
     var anyEngineEnabled: Bool {
@@ -1324,12 +1324,10 @@ final class VibeController: ObservableObject {
             keyboardBrightness = 0.85
         }
         keyboardLightEnabled = turningOn
-        vibeEngine.playAppFocusConfirmation(enabled: keyboardLightEnabled, intensity: Float(intensity))
     }
 
     func selectKeyboardLightMode(_ mode: KeyboardLightMode) {
         keyboardLightMode = mode
-        vibeEngine.playQuickSkipTick()
     }
 
     func toggleLiveMic() {
@@ -1661,7 +1659,7 @@ final class VibeController: ObservableObject {
     }
 
     private func syncAppFocusMonitor() {
-        let shouldMonitor = !liveMicEnabled && appFocusEnabled && shouldRunMusicSync
+        let shouldMonitor = !liveMicEnabled && appFocusEnabled && (shouldRunMusicSync || shouldRunKeyboardAudio)
         if shouldMonitor && !appFocusMonitorRunning {
             appFocusMonitorRunning = true
             appFocusMonitor.start(target: appFocusTarget)
@@ -1727,9 +1725,10 @@ final class VibeController: ObservableObject {
 
     private func updateEngineParams() {
         let currentInt = Float(intensity)
+        let focusAllowsAudio = !isWaitingForFocusedApp
         mirrors.updateParams(
-            audioHapticsAllowed: shouldRunMusicSync,
-            keyboardAudioAllowed: shouldRunKeyboardAudio,
+            audioHapticsAllowed: shouldRunMusicSync && focusAllowsAudio,
+            keyboardAudioAllowed: shouldRunKeyboardAudio && focusAllowsAudio,
             ringtoneActive: isRingtoneSyncActive,
             intensity: currentInt,
             preset: preset,
@@ -1826,16 +1825,16 @@ final class VibeController: ObservableObject {
                 _ = vibeEngine.openMotor()
                 hardwareWarning = vibeEngine.statusMessage
             }
-            if shouldRunMusicSync && appFocusEnabled {
+            if appFocusEnabled {
                 let ids = appFocusSnapshot.processIDs
                 if ids.isEmpty {
-                    // Focused app isn't playing: if keyboard lighting ALSO isn't running solo, stop tap for 0% CPU!
+                    // Focused app isn't playing: pause shared audio tap for BOTH Trackpad & Keyboard Lighting!
+                    targetTap = .none
+                    tapLabel = ""
                     if shouldRunKeyboardAudio {
-                        targetTap = .musicGlobal
-                        tapLabel = "VibePAD Keyboard Audio Tap"
-                    } else {
-                        targetTap = .none
-                        tapLabel = ""
+                        vibeLightEngine.settleToUserBrightness()
+                        keyboardLiveLevel = Float(keyboardBrightness)
+                        keyboardDropBloom = 0
                     }
                 } else {
                     targetTap = .appFocus(ids)
@@ -2127,6 +2126,7 @@ final class VibeController: ObservableObject {
         if !keyboardLightMode.needsAudioCapture {
             return "BREATH · \(Int((keyboardLiveLevel * 100).rounded()))%"
         }
+        if isWaitingForFocusedApp { return "WAIT · \(appFocusTarget.shortBadge)" }
         if liveMicEnabled && isCalibratingMic { return "CALIBRATING" }
         switch captureState {
         case .stopped:  return "READY · \(macPct)%"
@@ -3680,6 +3680,22 @@ private struct VibePopoverView: View {
                     isOn: controller.keyboardKeepSoftBase,
                     palette: palette,
                     action: { controller.keyboardKeepSoftBase.toggle() }
+                )
+
+                AppFocusRow(
+                    isOn: controller.appFocusEnabled,
+                    selectedTarget: controller.appFocusTarget,
+                    activeAppLabel: controller.appFocusSnapshot.activeAppLabel,
+                    dimmed: controller.liveMicEnabled || !controller.keyboardLightMode.needsAudioCapture,
+                    palette: palette,
+                    onSelectTarget: { chosen in
+                        storedAppFocusTargetRaw = chosen.rawValue
+                        controller.selectAppFocusTarget(chosen)
+                    },
+                    onToggle: {
+                        controller.toggleAppFocus()
+                        storedAppFocusEnabled = controller.appFocusEnabled
+                    }
                 )
 
                 ModeToggleRow(
