@@ -932,7 +932,7 @@ final class VibeController: ObservableObject {
         didSet {
             guard fourFingerTapEnabled != oldValue else { return }
             UserDefaults.standard.set(fourFingerTapEnabled, forKey: "vibepad.fourFingerTap")
-            vibeEngine.setFourFingerTapEnabled(fourFingerTapEnabled && !isSystemAsleep)
+            syncFourFingerTapListener()
         }
     }
 
@@ -1014,6 +1014,14 @@ final class VibeController: ObservableObject {
             UserDefaults.standard.set(kbPauseOnCall, forKey: "vibepad.kb.pauseOnCall")
             syncCallMonitor()
             reconcileEngineState()
+        }
+    }
+
+    @Published var kbFourFingerTapEnabled: Bool {
+        didSet {
+            guard kbFourFingerTapEnabled != oldValue else { return }
+            UserDefaults.standard.set(kbFourFingerTapEnabled, forKey: "vibepad.kb.fourFingerTap")
+            syncFourFingerTapListener()
         }
     }
 
@@ -1167,6 +1175,7 @@ final class VibeController: ObservableObject {
         let liveMacKbBright   = vibeLightEngine.isAvailable ? Double(vibeLightEngine.conjoinedBrightness) : 0.80
         let savedKbMode       = KeyboardLightMode.fromStored(defaults.string(forKey: "vibepad.kb.mode"))
         let savedKbSoftBase   = defaults.object(forKey: "vibepad.kb.softBase") as? Bool ?? true
+        let savedKbFourFinger = defaults.object(forKey: "vibepad.kb.fourFingerTap") as? Bool ?? false
         let savedKbCallPause  = defaults.object(forKey: "vibepad.kb.pauseOnCall") as? Bool ?? true
         let savedKbPowerPause = defaults.object(forKey: "vibepad.kb.pauseInLowPowerMode") as? Bool ?? true
 
@@ -1190,6 +1199,7 @@ final class VibeController: ObservableObject {
         self.keyboardLiveLevel = Float(max(0.0, min(1.0, liveMacKbBright)))
         self.keyboardLightMode = savedKbMode
         self.keyboardKeepSoftBase = savedKbSoftBase
+        self.kbFourFingerTapEnabled = savedKbFourFinger
         self.kbPauseOnCall = savedKbCallPause
         self.kbPauseInLowPowerMode = savedKbPowerPause
 
@@ -1206,7 +1216,7 @@ final class VibeController: ObservableObject {
         syncOutputRouteMonitor()
         syncRingtoneMonitor()
         syncMacHapticsMonitor()
-        vibeEngine.setFourFingerTapEnabled(savedFourFinger)
+        syncFourFingerTapListener()
 
         // Defer live audio tap until first-time setup completes so Step 1 can cleanly explain
         // and trigger System Audio Recording Only permission!
@@ -1313,12 +1323,23 @@ final class VibeController: ObservableObject {
         }
     }
 
+    private var anyFourFingerTapEnabled: Bool {
+        fourFingerTapEnabled || kbFourFingerTapEnabled
+    }
+
+    private func syncFourFingerTapListener() {
+        vibeEngine.setFourFingerTapEnabled(anyFourFingerTapEnabled && !isSystemAsleep)
+    }
+
     func toggleKeyboardLighting() {
+        setKeyboardLightingEnabled(!keyboardLightEnabled)
+    }
+
+    private func setKeyboardLightingEnabled(_ turningOn: Bool) {
         if !vibeLightEngine.isAvailable {
             _ = vibeLightEngine.probeHardware()
             keyboardHardwareWarning = vibeLightEngine.statusMessage
         }
-        let turningOn = !keyboardLightEnabled
         if turningOn, vibeLightEngine.isAvailable, !vibeLightEngine.isAmbientSuppressed, keyboardBrightness < 0.05 {
             // Only lift from 0% when manually turned all the way down (never fight macOS bright-light auto-shutoff)
             keyboardBrightness = 0.85
@@ -1336,10 +1357,42 @@ final class VibeController: ObservableObject {
     }
 
     func handleFourFingerTapToggle() {
-        guard !isDrawMode && !isRingtoneSyncActive else { return }
-        isEnabled.toggle()
-        if !isPausedForCall && !isPausedForLowPower {
-            vibeEngine.playFourFingerConfirmation(turningOn: isEnabled, intensity: Float(intensity))
+        guard !isRingtoneSyncActive else { return }
+
+        if fourFingerTapEnabled && kbFourFingerTapEnabled {
+            // Both 4-finger tap toggles are ON: 4-step cycle!
+            // 1st tap: Trackpad ON -> 2nd tap: Keyboard ON -> 3rd tap: Trackpad OFF -> 4th tap: Keyboard OFF
+            let trackpadOn = isEnabled || isDrawMode
+            let keyboardOn = keyboardLightEnabled
+
+            switch (trackpadOn, keyboardOn) {
+            case (false, false):
+                isEnabled = true
+                if !isPausedForCall && !isPausedForLowPower {
+                    vibeEngine.playFourFingerConfirmation(turningOn: true, intensity: Float(intensity))
+                }
+            case (true, false):
+                setKeyboardLightingEnabled(true)
+            case (true, true):
+                if isDrawMode {
+                    isDrawMode = false
+                } else {
+                    isEnabled = false
+                }
+                if !isPausedForCall && !isPausedForLowPower {
+                    vibeEngine.playFourFingerConfirmation(turningOn: false, intensity: Float(intensity))
+                }
+            case (false, true):
+                setKeyboardLightingEnabled(false)
+            }
+        } else if fourFingerTapEnabled {
+            guard !isDrawMode else { return }
+            isEnabled.toggle()
+            if !isPausedForCall && !isPausedForLowPower {
+                vibeEngine.playFourFingerConfirmation(turningOn: isEnabled, intensity: Float(intensity))
+            }
+        } else if kbFourFingerTapEnabled {
+            toggleKeyboardLighting()
         }
     }
 
@@ -1535,7 +1588,7 @@ final class VibeController: ObservableObject {
                 guard let self else { return }
                 self.isSystemAsleep = false
                 self.isScreenAsleep = false
-                self.vibeEngine.setFourFingerTapEnabled(self.fourFingerTapEnabled)
+                self.syncFourFingerTapListener()
                 self.syncMacHapticsMonitor()
                 self.vibeEngine.triggerVelvetFadeIn()
                 self.reconcileEngineState()
@@ -3576,7 +3629,9 @@ private struct VibePopoverView: View {
 
                 ModeToggleRow(
                     title: "4-Finger Tap to Pause/Resume",
-                    subtext: "(Tap 4 fingers anywhere on the trackpad to toggle)",
+                    subtext: (storedFourFingerTap && controller.kbFourFingerTapEnabled)
+                        ? "(4-step cycle: 1 Trackpad ON · 2 Keyboard ON · 3 Trackpad OFF · 4 Keyboard OFF)"
+                        : "(Tap 4 fingers anywhere on the trackpad to toggle)",
                     isOn: storedFourFingerTap,
                     palette: palette,
                     action: { storedFourFingerTap.toggle() }
@@ -3704,6 +3759,16 @@ private struct VibePopoverView: View {
                     isOn: controller.liveMicEnabled,
                     palette: palette,
                     action: { controller.toggleLiveMic() }
+                )
+
+                ModeToggleRow(
+                    title: "4-Finger Tap to Pause/Resume",
+                    subtext: (controller.fourFingerTapEnabled && controller.kbFourFingerTapEnabled)
+                        ? "(4-step cycle: 1 Trackpad ON · 2 Keyboard ON · 3 Trackpad OFF · 4 Keyboard OFF)"
+                        : "(Tap 4 fingers anywhere on the trackpad to toggle keyboard lighting)",
+                    isOn: controller.kbFourFingerTapEnabled,
+                    palette: palette,
+                    action: { controller.kbFourFingerTapEnabled.toggle() }
                 )
 
                 ModeToggleRow(
