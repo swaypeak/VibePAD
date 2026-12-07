@@ -2761,16 +2761,16 @@ final class AudioAnalyzer: @unchecked Sendable {
         var kickOnset: Float = 0
         if (now - lastKickOnsetTime) > 0.090,
            kickNorm > 0.21,
-           kickNorm > kickAvg * 1.24 || (kickDelta > 0.12 && kickNorm > 0.30) {
-            kickOnset = min(1.0, (kickNorm - kickAvg * 0.62) * 1.62 + kickDelta * 0.85)
+           kickNorm > kickAvg * 1.24 || (kickDelta > 0.088 && kickNorm > 0.28) {
+            kickOnset = min(1.0, (kickNorm - kickAvg * 0.62) * 1.62 + kickDelta * 0.95)
             lastKickOnsetTime = now
         }
 
         var rhythmOnset: Float = 0
         if (now - lastRhythmOnsetTime) > 0.080,
            rhythmNorm > 0.20,
-           rhythmNorm > rhythmAvg * 1.28 || (rhythmDelta > 0.11 && rhythmNorm > 0.28) {
-            rhythmOnset = min(1.0, (rhythmNorm - rhythmAvg * 0.65) * 1.52 + rhythmDelta * 0.78)
+           rhythmNorm > rhythmAvg * 1.28 || (rhythmDelta > 0.082 && rhythmNorm > 0.26) {
+            rhythmOnset = min(1.0, (rhythmNorm - rhythmAvg * 0.65) * 1.52 + rhythmDelta * 0.88)
             lastRhythmOnsetTime = now
         }
 

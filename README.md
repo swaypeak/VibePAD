@@ -25,6 +25,7 @@
   <a href="#modes">Modes</a> ·
   <a href="#install-from-source">Install</a> ·
   <a href="#hardware-and-compatibility">Compatibility</a> ·
+  <a href="#version-milestones">Version Milestones</a> ·
   <a href="#license-and-attribution">License</a>
 </p>
 
@@ -157,7 +158,16 @@ cp -R build/VibePAD.app /Applications/
 | [`Info.plist`](Info.plist) | Background agent (`LSUIElement = true`), audio/mic usage descriptions, minimum macOS `14.2`, version `4.0.0` |
 | [`build.sh`](build.sh) | Builds Universal (`arm64` + `x86_64`) `VibePAD.app`, compiles `AppIcon.icns` + `Assets.car` from `image.jpeg`, and ad-hoc signs it |
 
+## Version Milestones
 
+| Version | Milestone | Key Additions | Key Changes | Removals / Replacements |
+|---|---|---|---|---|
+| **[V1 (`1.0.0`)](https://github.com/swaypeak/VibePAD/releases/tag/v1.0.0)** | Initial Force Touch Music Surface | Driverless macOS 14.2+ `CATapDescription` capture, 2048-pt `vDSP` FFT, `MultitouchSupport` bridge, 6 presets, Draw mode, 3 themes, Velvet Fade-In, 4-Finger Tap, Auto-Pause (`Call`, `Low Power`, `Headphones Only`), Auto-Sleep, `⌥⇧V` hotkey, Launch at Login | Replaced `nospeaker` speech synthesis with live system audio capture & low-frequency tactile synthesis | Virtual audio driver requirement (no BlackHole / kexts) |
+| **[V2 (`2.0.0`)](https://github.com/swaypeak/VibePAD/releases/tag/v2.0.0)** | Process Isolation, Ringtone Sync & Deep Vocal DSP | **App Focus** (`Playing Now`, `Apple Music`, `Spotify`, `YouTube`), **Ringtone Vibration Sync**, `Micro-Clicks` Draw texture, inline bubble dropdowns | `21.3 ms` phoneme window, Wiener Mid/Side isolation, 512-pt Boersma/Comb `f0`, Order-14 LPC `F1 < F2 < F3`, pitch-synchronous OLA | Global-only audio capture limitation when focusing a single app |
+| **[V3 (`3.0.0`)](https://github.com/swaypeak/VibePAD/releases/tag/v3.0.0)** | Cinema Mode, Velvet Voice, 4 Draw Textures & Mac Haptics | **Cinema** preset (dialog suppression + `< 78 Hz` LFE), `Strings` & `Elastic` silent Draw textures, **Mac Haptics** (`Volume`, `Mute`, `Brightness`, `Space Swipe`, `App Switch`), per-app Feel preset memory | Re-engineered `Lyrics` into rattle-free **Velvet Voice** (`≤ 0.48` ceiling, `F1+F2 ≤ 2,320 Hz`, `24 ms` tongue-slew, `1.36×` FOF OLA); moved Velvet Fade-In & Ringtone Sync into seamless background features | Standalone `Rhythm` preset (merged into `Rhythm + Bass`); harsh `F3` (`≤ 4.2 kHz`) & `2.6–8.2 kHz` sibilance bursts; extra Fade-In / Ringtone UI toggles |
+| **[V4 (`4.0.0`, Build 15)](https://github.com/swaypeak/VibePAD/releases/tag/v4.0.0)** | Dual-Engine Tactile + Keyboard Optical Architecture | **`VibeLightEngine`** (`CoreBrightness`, 4 modes, 1:1 `MAC SYNC`, `Keep Soft Base Glow`, full native ALS hand-back, zero-write sleep/wake recovery), **`Trackpad` · `Keyboard Lighting`** switcher, single-pass 100 Hz shared DSP, **Drop-Bloom (`1.18×`)**, **Live Mic + Clap Ripples**, dedicated **Mac Haptics meter & slider** (active in Draw), shared **App Focus**, dual **4-Finger Tap + 4-step cycle**, First-Time Setup, **`VibeUpdater`** SHA-256 self-updater, V4 icon | Renamed `HapticEngine.swift` → `VibeEngine.swift`; direct-CF hot path; Swift 6 strict-concurrency clean (`arm64` + `x86_64`); restored V1 kick punch & weight (`14.0–18.5 ms` pulses, `44 ms` decay, tuned 100 Hz onset deltas) | `HapticEngine.swift`; independent keyboard brightness scaling; trackpad clicks on Keyboard Lighting UI actions; `!isDrawMode` block on Mac Haptics; idle/wake `CoreBrightness` writes |
+
+For the full version-by-version breakdown, see [`V1_TO_V4_RELEASE_NOTES.md`](V1_TO_V4_RELEASE_NOTES.md).
 
 ## Credits
 

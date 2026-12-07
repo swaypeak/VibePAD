@@ -83,11 +83,11 @@ enum FeelPreset: String, CaseIterable, Identifiable, Sendable {
     /// Lyrics stays strictly <= 0.48 so the trackpad glass radiates soft, rattle-free acoustic speech.
     var maxStrengthCap: Float {
         switch self {
-        case .bassOnly:   return 0.88
-        case .rhythmBass: return 0.88
+        case .bassOnly:   return 0.90
+        case .rhythmBass: return 0.90
         case .cinema:     return 0.90
         case .lyrics:     return 0.48
-        case .fullSong:   return 0.84
+        case .fullSong:   return 0.86
         case .subtle:     return 0.52
         }
     }
@@ -1091,14 +1091,12 @@ final class VibeEngine: @unchecked Sendable {
             }
         }
 
-        // 1. Update refined envelopes (V4 tightened phase locking + Drop-Bloom swell)
+        // 1. Update refined envelopes (V1 kick pitch-drop punch + V4 Drop-Bloom swell)
         if fKickOnset > kickEnvelope {
-            if fKickOnset > kickEnvelope * 0.85 || kickEnvelope < 0.22 {
-                kickPitchPhase = 0.0
-            }
+            kickPitchPhase = 0.0
             kickEnvelope = min(1.0, fKickOnset)
         } else {
-            kickEnvelope *= expf(-safeDt / 0.042)
+            kickEnvelope *= expf(-safeDt / 0.044)
             kickPitchPhase += Double(safeDt)
         }
 
@@ -1265,7 +1263,7 @@ final class VibeEngine: @unchecked Sendable {
                 let h2 = useSnare ? snareHz : min(148.0, bodyHz * 1.5)
                 let a1 = useSnare ? 0.54 : 0.74
                 let a2 = useSnare ? 0.46 : 0.26
-                let durMs = useSnare ? 12.5 : 13.0
+                let durMs = useSnare ? 15.5 : 17.5
 
                 _lastOutputLevel = finalLevel
                 _lastFrequencyHz = displayHz
@@ -1285,7 +1283,7 @@ final class VibeEngine: @unchecked Sendable {
         var rawStrength: Float = 0.0
         var transientEnergy: Float = 0.0
         var displayHz: Double = bodyHz
-        var pulseDurationMs: Double = 13.0
+        var pulseDurationMs: Double = 17.5
 
         switch preset {
         case .bassOnly:
@@ -1320,17 +1318,17 @@ final class VibeEngine: @unchecked Sendable {
                 h1 = lfeHz;   a1 = Double(0.56 + cinemaLFEEnvelope * 0.24)
                 h2 = shockHz; a2 = Double(0.44 + cinemaImpactEnvelope * 0.30)
                 displayHz = (cinemaImpactEnvelope > cinemaLFEEnvelope) ? shockHz : lfeHz
-                pulseDurationMs = 14.5
+                pulseDurationMs = 17.5
             } else if cinemaImpactEnvelope > 0.14 {
                 h1 = shockHz;          a1 = 0.76
                 h2 = max(62.0, lfeHz); a2 = 0.24
                 displayHz = shockHz
-                pulseDurationMs = 11.5
+                pulseDurationMs = 14.0
             } else {
                 h1 = lfeHz;                    a1 = 0.82
                 h2 = min(135.0, lfeHz * 1.5);  a2 = 0.18
                 displayHz = lfeHz
-                pulseDurationMs = 15.5
+                pulseDurationMs = 18.5
             }
 
         case .rhythmBass:
@@ -1347,12 +1345,12 @@ final class VibeEngine: @unchecked Sendable {
                 h1 = deepAnchorHz; a1 = Double(0.48 + max(kickEnvelope, subEnvelope) * 0.22)
                 h2 = snareHz;      a2 = Double(0.44 + rhythmEnvelope * 0.26)
                 displayHz = (rhythmEnvelope > kickEnvelope) ? snareHz : deepAnchorHz
-                pulseDurationMs = 12.0
+                pulseDurationMs = 15.5
             } else if rhythmEnvelope > 0.16 {
                 h1 = snareHz;           a1 = 0.70
                 h2 = max(66.0, bodyHz); a2 = 0.30
                 displayHz = snareHz
-                pulseDurationMs = 11.5
+                pulseDurationMs = 14.5
             } else if kickEnvelope > 0.12 {
                 h1 = deepAnchorHz; a1 = 0.70
                 h2 = bodyHz;       a2 = 0.30
