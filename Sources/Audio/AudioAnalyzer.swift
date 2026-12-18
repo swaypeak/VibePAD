@@ -1,41 +1,36 @@
 // AudioAnalyzer.swift
-// VibePAD V4 — Single-Pass 100 Hz CoreAudio + vDSP Acoustic Engine
+// VibePAD V5 — Single-Pass 100 Hz CoreAudio + vDSP Acoustic & Scene Engine
 //
 // Powers BOTH VibeEngine (Force Touch trackpad) and VibeLightEngine (keyboard backlight) from
-// ONE shared 100 Hz DSP pass — zero duplicate audio taps or FFTs:
-// - System Audio Process Taps (Global, App Focus, Ringtone) + CoreAudio Live Mic Input
-// - Live Mic 0.5 s automatic room noise-floor calibration & Clap / Tap-Beat trigger
-// - Rolling ~2.5 s energy-contrast Drop-Bloom detector (synchronized across trackpad & keys)
-// - IMAX/DualSense Cinema LFE + Active Dialog Gate & Velvet Voice 12 kHz LPC/Comb Vocal DSP
-// - Zero third-party dependencies, zero hot-path allocations, strict finite sample scrubbing,
-//   closed-popover spectrum bypass, and automatic silence sleep (~2.5 s).
+// ONE shared 100 Hz DSP pass — zero duplicate audio taps, zero hot-path heap allocations:
+// - AA-1: > 64 kHz 2:1 / 4:1 zero-alloc decimation to ~44.1/48 kHz + dynamic binRange(210, 4030)
+// - AA-2: Float32, Int16 & Int32 Live Mic PCM decoding
+// - AA-3: Atomic liveMicRequestGeneration race guard on async mic permission
+// - AA-4 & #93: Exact measured-dt continuous-time filters (exp(-dt/tau)) + dual-stage post-drop AGC
+// - Section 3.0.B: Vectorized vDSP ring buffer, vDSP_sve power-band sums, Side-FFT elision,
+//   TactileFrame.emptySpectrum (0 allocs when popover closed)
+// - #100 Fast 10.7 ms (512-pt) transient window, #94 Phase-Vocoder < 1.5 Hz 808 pitch,
+//   #78 Sub-Bass Tightness, #92 Snare-Wire/Clap Flux, #95/#96 Velvet Voice 75–680 Hz + Synth Reject,
+//   #102/#103 Cinema Action + P/B Plosive Rejection, #106/#107/#35/#121/#124 Live Mic V5,
+//   #2 Fade-Out Outro Hysteresis, BeatGridTracker (#18/#32/#75), DropAndDynamicsTracker (#29/#55/#120),
+//   StudioAccessoryDSP (#15/#16/#17/#65–#70/#122), VibratoTracker (#33/#36), VibeIntelligence (#116).
 
 import Accelerate
-import AppKit
 import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
 import QuartzCore
 
-// MARK: - Capture & Visualizer Modes
+// MARK: - PCM Sample Format (AA-2)
 
-enum CaptureState: Equatable, Sendable {
-    case stopped
-    case active
-    case sleeping
-    case error(String)
+enum PCMInputFormat: Sendable, Equatable {
+    case float32
+    case int16
+    case int32
 }
 
-enum DSPVisualMode: Int, Sendable {
-    case bass = 0
-    case lyrics = 1
-    case fullSong = 2
-    case ringtone = 3
-    case cinema = 4
-}
-
-// MARK: - Zero-Allocation 3-Frame Median Filter (Exact nospeaker Glottal/Formant Stability)
+// MARK: - Zero-Allocation 3-Frame Median Filter
 
 private struct Median3 {
     private var a: Double
@@ -43,9 +38,7 @@ private struct Median3 {
     private var c: Double
 
     init(_ initial: Double) {
-        self.a = initial
-        self.b = initial
-        self.c = initial
+        self.a = initial; self.b = initial; self.c = initial
     }
 
     mutating func reset(_ value: Double) {
@@ -53,134 +46,235 @@ private struct Median3 {
     }
 
     mutating func push(_ x: Double) -> Double {
-        a = b
-        b = c
-        c = x
-        // Branch-minimal 3-element median: kills single-frame glitches with zero step lag!
+        a = b; b = c; c = x
         return max(min(a, b), min(max(a, b), c))
     }
 }
 
-// MARK: - Lock-Free Stereo Mid/Side Ring Buffer (Zero Allocations in IOProc)
+// MARK: - Vectorized Lock-Free Stereo Mid/Side Ring Buffer (Zero Allocations in IOProc)
 
 private final class StereoMidSideRingBuffer: @unchecked Sendable {
     private let capacity: Int
     private let mask: Int
     private var midStorage: [Float]
     private var sideStorage: [Float]
+    private var scratchL: [Float]
+    private var scratchR: [Float]
+    private var scratchMid: [Float]
+    private var scratchSide: [Float]
     private var writeIndex: Int = 0
     private var lock = os_unfair_lock()
+
+    private static let chunkCap = 4096
 
     init(powerOfTwoCapacity: Int) {
         self.capacity = powerOfTwoCapacity
         self.mask = powerOfTwoCapacity - 1
         self.midStorage = [Float](repeating: 0, count: powerOfTwoCapacity)
         self.sideStorage = [Float](repeating: 0, count: powerOfTwoCapacity)
+        self.scratchL = [Float](repeating: 0, count: Self.chunkCap)
+        self.scratchR = [Float](repeating: 0, count: Self.chunkCap)
+        self.scratchMid = [Float](repeating: 0, count: Self.chunkCap)
+        self.scratchSide = [Float](repeating: 0, count: Self.chunkCap)
     }
 
+    /// Scrubs non-finite samples and clips in place, then writes `count` samples with optional `decim` (1, 2, 4).
     @discardableResult
-    func pushMono(samples: UnsafePointer<Float>, count: Int) -> Float {
+    func pushMono(samples: UnsafePointer<Float>, count: Int, decim: Int = 1) -> Float {
         guard count > 0 else { return 0 }
-        var sumSq: Float = 0
+        let d = max(1, min(4, decim))
+        var totalSumSq: Float = 0
+        var totalFrames = 0
 
         os_unfair_lock_lock(&lock)
-        var idx = writeIndex
-        for i in 0..<count {
-            let raw = samples[i]
-            let s: Float = raw.isFinite ? max(-4.0, min(4.0, raw)) : 0
-            let pos = idx & mask
-            midStorage[pos] = s
-            sideStorage[pos] = 0
-            sumSq += s * s
-            idx += 1
+        var offset = 0
+        while offset < count {
+            let take = min(Self.chunkCap, count - offset)
+            for i in 0..<take {
+                let raw = samples[offset + i]
+                scratchL[i] = raw.isFinite ? raw : 0
+            }
+            var lo: Float = -4.0
+            var hi: Float = 4.0
+            vDSP_vclip(scratchL, 1, &lo, &hi, &scratchMid, 1, vDSP_Length(take))
+
+            var chunkSq: Float = 0
+            vDSP_svesq(scratchMid, 1, &chunkSq, vDSP_Length(take))
+            totalSumSq += chunkSq
+            totalFrames += take
+
+            writeDecimatedLocked(midCount: take, includeSide: false, decim: d)
+            offset += take
         }
-        writeIndex = idx
         os_unfair_lock_unlock(&lock)
 
-        let rms = sqrtf(sumSq / Float(count))
+        let rms = sqrtf(totalSumSq / Float(max(1, totalFrames)))
         return rms.isFinite ? rms : 0
     }
 
     @discardableResult
-    func pushInterleaved(samples: UnsafePointer<Float>, frames: Int, channels: Int) -> Float {
+    func pushInterleaved(samples: UnsafePointer<Float>, frames: Int, channels: Int, decim: Int = 1) -> Float {
         guard frames > 0, channels > 0 else { return 0 }
-        var sumSq: Float = 0
+        if channels == 1 {
+            return pushMono(samples: samples, count: frames, decim: decim)
+        }
+        let d = max(1, min(4, decim))
+        var totalSumSq: Float = 0
+        var totalFrames = 0
 
         os_unfair_lock_lock(&lock)
-        var idx = writeIndex
-        if channels >= 2 {
-            for f in 0..<frames {
-                let base = f * channels
+        var offset = 0
+        while offset < frames {
+            let take = min(Self.chunkCap, frames - offset)
+            for f in 0..<take {
+                let base = (offset + f) * channels
                 let rawL = samples[base]
                 let rawR = samples[base + 1]
-                let l: Float = rawL.isFinite ? max(-4.0, min(4.0, rawL)) : 0
-                let r: Float = rawR.isFinite ? max(-4.0, min(4.0, rawR)) : 0
-                let mid = (l + r) * 0.5
-                let side = (l - r) * 0.5
-                let pos = idx & mask
-                midStorage[pos] = mid
-                sideStorage[pos] = side
-                sumSq += (l * l + r * r) * 0.5
-                idx += 1
+                scratchL[f] = rawL.isFinite ? rawL : 0
+                scratchR[f] = rawR.isFinite ? rawR : 0
             }
-        } else {
-            for f in 0..<frames {
-                let raw = samples[f]
-                let s: Float = raw.isFinite ? max(-4.0, min(4.0, raw)) : 0
-                let pos = idx & mask
-                midStorage[pos] = s
-                sideStorage[pos] = 0
-                sumSq += s * s
-                idx += 1
-            }
+            var lo: Float = -4.0
+            var hi: Float = 4.0
+            vDSP_vclip(scratchL, 1, &lo, &hi, &scratchL, 1, vDSP_Length(take))
+            vDSP_vclip(scratchR, 1, &lo, &hi, &scratchR, 1, vDSP_Length(take))
+
+            var sqL: Float = 0
+            var sqR: Float = 0
+            vDSP_svesq(scratchL, 1, &sqL, vDSP_Length(take))
+            vDSP_svesq(scratchR, 1, &sqR, vDSP_Length(take))
+            totalSumSq += (sqL + sqR) * 0.5
+            totalFrames += take
+
+            var half: Float = 0.5
+            vDSP_vasm(scratchL, 1, scratchR, 1, &half, &scratchMid, 1, vDSP_Length(take))
+            vDSP_vsub(scratchR, 1, scratchL, 1, &scratchSide, 1, vDSP_Length(take))
+            vDSP_vsmul(scratchSide, 1, &half, &scratchSide, 1, vDSP_Length(take))
+
+            writeDecimatedLocked(midCount: take, includeSide: true, decim: d)
+            offset += take
         }
-        writeIndex = idx
         os_unfair_lock_unlock(&lock)
 
-        let rms = sqrtf(sumSq / Float(frames))
+        let rms = sqrtf(totalSumSq / Float(max(1, totalFrames)))
         return rms.isFinite ? rms : 0
     }
 
     @discardableResult
-    func pushNonInterleavedStereo(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int) -> Float {
+    func pushNonInterleavedStereo(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int, decim: Int = 1) -> Float {
         guard frames > 0 else { return 0 }
-        var sumSq: Float = 0
+        let d = max(1, min(4, decim))
+        var totalSumSq: Float = 0
+        var totalFrames = 0
 
         os_unfair_lock_lock(&lock)
-        var idx = writeIndex
-        for f in 0..<frames {
-            let rawL = left[f]
-            let rawR = right[f]
-            let l: Float = rawL.isFinite ? max(-4.0, min(4.0, rawL)) : 0
-            let r: Float = rawR.isFinite ? max(-4.0, min(4.0, rawR)) : 0
-            let mid = (l + r) * 0.5
-            let side = (l - r) * 0.5
-            let pos = idx & mask
-            midStorage[pos] = mid
-            sideStorage[pos] = side
-            sumSq += (l * l + r * r) * 0.5
-            idx += 1
+        var offset = 0
+        while offset < frames {
+            let take = min(Self.chunkCap, frames - offset)
+            for f in 0..<take {
+                let rawL = left[offset + f]
+                let rawR = right[offset + f]
+                scratchL[f] = rawL.isFinite ? rawL : 0
+                scratchR[f] = rawR.isFinite ? rawR : 0
+            }
+            var lo: Float = -4.0
+            var hi: Float = 4.0
+            vDSP_vclip(scratchL, 1, &lo, &hi, &scratchL, 1, vDSP_Length(take))
+            vDSP_vclip(scratchR, 1, &lo, &hi, &scratchR, 1, vDSP_Length(take))
+
+            var sqL: Float = 0
+            var sqR: Float = 0
+            vDSP_svesq(scratchL, 1, &sqL, vDSP_Length(take))
+            vDSP_svesq(scratchR, 1, &sqR, vDSP_Length(take))
+            totalSumSq += (sqL + sqR) * 0.5
+            totalFrames += take
+
+            var half: Float = 0.5
+            vDSP_vasm(scratchL, 1, scratchR, 1, &half, &scratchMid, 1, vDSP_Length(take))
+            vDSP_vsub(scratchR, 1, scratchL, 1, &scratchSide, 1, vDSP_Length(take))
+            vDSP_vsmul(scratchSide, 1, &half, &scratchSide, 1, vDSP_Length(take))
+
+            writeDecimatedLocked(midCount: take, includeSide: true, decim: d)
+            offset += take
         }
-        writeIndex = idx
         os_unfair_lock_unlock(&lock)
 
-        let rms = sqrtf(sumSq / Float(frames))
+        let rms = sqrtf(totalSumSq / Float(max(1, totalFrames)))
         return rms.isFinite ? rms : 0
+    }
+
+    private func writeDecimatedLocked(midCount: Int, includeSide: Bool, decim: Int) {
+        var idx = writeIndex
+        if decim == 1 {
+            if includeSide {
+                for i in 0..<midCount {
+                    let pos = idx & mask
+                    midStorage[pos] = scratchMid[i]
+                    sideStorage[pos] = scratchSide[i]
+                    idx += 1
+                }
+            } else {
+                for i in 0..<midCount {
+                    let pos = idx & mask
+                    midStorage[pos] = scratchMid[i]
+                    sideStorage[pos] = 0
+                    idx += 1
+                }
+            }
+        } else {
+            let invD = 1.0 / Float(decim)
+            let outCount = midCount / decim
+            if includeSide {
+                for o in 0..<outCount {
+                    let base = o * decim
+                    var mAcc: Float = 0
+                    var sAcc: Float = 0
+                    for k in 0..<decim {
+                        mAcc += scratchMid[base + k]
+                        sAcc += scratchSide[base + k]
+                    }
+                    let pos = idx & mask
+                    midStorage[pos] = mAcc * invD
+                    sideStorage[pos] = sAcc * invD
+                    idx += 1
+                }
+            } else {
+                for o in 0..<outCount {
+                    let base = o * decim
+                    var mAcc: Float = 0
+                    for k in 0..<decim { mAcc += scratchMid[base + k] }
+                    let pos = idx & mask
+                    midStorage[pos] = mAcc * invD
+                    sideStorage[pos] = 0
+                    idx += 1
+                }
+            }
+        }
+        writeIndex = idx
     }
 
     func copyLatest(count: Int, midDest: inout [Float], sideDest: inout [Float], includeSide: Bool) {
         guard count <= capacity, midDest.count >= count else { return }
         os_unfair_lock_lock(&lock)
-        let start = writeIndex - count
-        if includeSide && sideDest.count >= count {
-            for i in 0..<count {
-                let pos = (start + i) & mask
-                midDest[i] = midStorage[pos]
-                sideDest[i] = sideStorage[pos]
+        let start = (writeIndex - count) & mask
+        let firstChunk = min(count, capacity - start)
+        let secondChunk = count - firstChunk
+
+        midStorage.withUnsafeBufferPointer { src in
+            midDest.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress!.update(from: src.baseAddress!.advanced(by: start), count: firstChunk)
+                if secondChunk > 0 {
+                    dst.baseAddress!.advanced(by: firstChunk).update(from: src.baseAddress!, count: secondChunk)
+                }
             }
-        } else {
-            for i in 0..<count {
-                midDest[i] = midStorage[(start + i) & mask]
+        }
+        if includeSide && sideDest.count >= count {
+            sideStorage.withUnsafeBufferPointer { src in
+                sideDest.withUnsafeMutableBufferPointer { dst in
+                    dst.baseAddress!.update(from: src.baseAddress!.advanced(by: start), count: firstChunk)
+                    if secondChunk > 0 {
+                        dst.baseAddress!.advanced(by: firstChunk).update(from: src.baseAddress!, count: secondChunk)
+                    }
+                }
             }
         }
         os_unfair_lock_unlock(&lock)
@@ -188,1194 +282,44 @@ private final class StereoMidSideRingBuffer: @unchecked Sendable {
 
     func clear() {
         os_unfair_lock_lock(&lock)
-        for i in 0..<capacity {
-            midStorage[i] = 0
-            sideStorage[i] = 0
+        midStorage.withUnsafeMutableBufferPointer { ptr in
+            var z: Float = 0
+            vDSP_vfill(&z, ptr.baseAddress!, 1, vDSP_Length(capacity))
+        }
+        sideStorage.withUnsafeMutableBufferPointer { ptr in
+            var z: Float = 0
+            vDSP_vfill(&z, ptr.baseAddress!, 1, vDSP_Length(capacity))
         }
         writeIndex = 0
         os_unfair_lock_unlock(&lock)
     }
 }
 
-// MARK: - Event-Driven Call Activity Monitor (CoreAudio, Zero Polling)
-
-final class CallActivityMonitor: @unchecked Sendable {
-    var onCallStateChange: (@Sendable (Bool) -> Void)?
-
-    private let queue = DispatchQueue(label: "com.vibepad.callmonitor", qos: .utility)
-    private var isMonitoring: Bool = false
-    private var watchedInputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
-    private var defaultInputListener: AudioObjectPropertyListenerBlock?
-    private var runningListener: AudioObjectPropertyListenerBlock?
-    private var lastReportedState: Bool = false
-
-    deinit {
-        stop()
-    }
-
-    func start() {
-        queue.async { [weak self] in
-            self?.startInternal()
-        }
-    }
-
-    func stop() {
-        queue.sync { [weak self] in
-            self?.stopInternal()
-        }
-    }
-
-    private func startInternal() {
-        guard !isMonitoring else { return }
-        isMonitoring = true
-
-        var defaultAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.rebindDefaultInputDevice()
-        }
-        defaultInputListener = defBlock
-        _ = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &defaultAddr,
-            queue,
-            defBlock
-        )
-
-        rebindDefaultInputDevice()
-    }
-
-    private func stopInternal() {
-        guard isMonitoring else { return }
-        isMonitoring = false
-
-        detachRunningListener()
-
-        if let defBlock = defaultInputListener {
-            var defaultAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &defaultAddr,
-                queue,
-                defBlock
-            )
-            defaultInputListener = nil
-        }
-
-        if lastReportedState {
-            lastReportedState = false
-            DispatchQueue.main.async { [weak self] in
-                self?.onCallStateChange?(false)
-            }
-        }
-    }
-
-    private func rebindDefaultInputDevice() {
-        guard isMonitoring else { return }
-        detachRunningListener()
-
-        var devID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            0,
-            nil,
-            &size,
-            &devID
-        )
-
-        guard status == noErr, devID != kAudioObjectUnknown else {
-            publishState(false)
-            return
-        }
-
-        watchedInputDeviceID = devID
-
-        var runAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        let runBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.checkCurrentInputRunningState()
-        }
-        runningListener = runBlock
-        _ = AudioObjectAddPropertyListenerBlock(devID, &runAddr, queue, runBlock)
-
-        checkCurrentInputRunningState()
-    }
-
-    private func detachRunningListener() {
-        if let runBlock = runningListener, watchedInputDeviceID != kAudioObjectUnknown {
-            var runAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectRemovePropertyListenerBlock(watchedInputDeviceID, &runAddr, queue, runBlock)
-        }
-        runningListener = nil
-        watchedInputDeviceID = AudioDeviceID(kAudioObjectUnknown)
-    }
-
-    private func checkCurrentInputRunningState() {
-        guard isMonitoring, watchedInputDeviceID != kAudioObjectUnknown else {
-            publishState(false)
-            return
-        }
-
-        var isRunning: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var runAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        let status = AudioObjectGetPropertyData(watchedInputDeviceID, &runAddr, 0, nil, &size, &isRunning)
-        publishState(status == noErr && isRunning != 0)
-    }
-
-    private func publishState(_ active: Bool) {
-        guard active != lastReportedState else { return }
-        lastReportedState = active
-        DispatchQueue.main.async { [weak self] in
-            self?.onCallStateChange?(active)
-        }
-    }
-}
-
-// MARK: - Event-Driven Headphone / External Output Route Monitor (CoreAudio, Zero Polling)
-
-final class OutputRouteMonitor: @unchecked Sendable {
-    var onHeadphonesStateChange: (@Sendable (Bool) -> Void)?
-
-    private let queue = DispatchQueue(label: "com.vibepad.outputroute", qos: .utility)
-    private var isMonitoring: Bool = false
-    private var watchedOutputDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
-    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
-    private var dataSourceListener: AudioObjectPropertyListenerBlock?
-    private var lastReportedHeadphones: Bool?
-
-    deinit {
-        stop()
-    }
-
-    func start() {
-        queue.async { [weak self] in
-            self?.startInternal()
-        }
-    }
-
-    func stop() {
-        queue.sync { [weak self] in
-            self?.stopInternal()
-        }
-    }
-
-    private func startInternal() {
-        guard !isMonitoring else { return }
-        isMonitoring = true
-        lastReportedHeadphones = nil
-
-        var defaultAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.rebindDefaultOutputDevice()
-        }
-        defaultOutputListener = defBlock
-        _ = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &defaultAddr,
-            queue,
-            defBlock
-        )
-
-        rebindDefaultOutputDevice()
-    }
-
-    private func stopInternal() {
-        guard isMonitoring else { return }
-        isMonitoring = false
-        detachDataSourceListener()
-
-        if let defBlock = defaultOutputListener {
-            var defaultAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &defaultAddr,
-                queue,
-                defBlock
-            )
-            defaultOutputListener = nil
-        }
-        lastReportedHeadphones = nil
-    }
-
-    private func rebindDefaultOutputDevice() {
-        guard isMonitoring else { return }
-        detachDataSourceListener()
-
-        var devID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            0,
-            nil,
-            &size,
-            &devID
-        )
-
-        guard status == noErr, devID != kAudioObjectUnknown else {
-            publish(false)
-            return
-        }
-
-        watchedOutputDeviceID = devID
-
-        var dsAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDataSource,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(devID, &dsAddr) {
-            let dsBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.evaluateCurrentOutput()
-            }
-            dataSourceListener = dsBlock
-            _ = AudioObjectAddPropertyListenerBlock(devID, &dsAddr, queue, dsBlock)
-        }
-
-        evaluateCurrentOutput()
-    }
-
-    private func detachDataSourceListener() {
-        if let dsBlock = dataSourceListener, watchedOutputDeviceID != kAudioObjectUnknown {
-            var dsAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDataSource,
-                mScope: kAudioObjectPropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectRemovePropertyListenerBlock(watchedOutputDeviceID, &dsAddr, queue, dsBlock)
-        }
-        dataSourceListener = nil
-        watchedOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
-    }
-
-    private func evaluateCurrentOutput() {
-        guard isMonitoring, watchedOutputDeviceID != kAudioObjectUnknown else {
-            publish(false)
-            return
-        }
-        publish(Self.isHeadphonesOrExternal(deviceID: watchedOutputDeviceID))
-    }
-
-    private func publish(_ connected: Bool) {
-        guard lastReportedHeadphones != connected else { return }
-        lastReportedHeadphones = connected
-        DispatchQueue.main.async { [weak self] in
-            self?.onHeadphonesStateChange?(connected)
-        }
-    }
-
-    static func currentDefaultIsHeadphonesOrExternal() -> Bool {
-        var devID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID) == noErr,
-              devID != kAudioObjectUnknown else {
-            return false
-        }
-        return isHeadphonesOrExternal(deviceID: devID)
-    }
-
-    static func isHeadphonesOrExternal(deviceID: AudioDeviceID) -> Bool {
-        guard deviceID != kAudioObjectUnknown else { return false }
-
-        var transport: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var transportAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(deviceID, &transportAddr, 0, nil, &size, &transport) == noErr {
-            if transport != kAudioDeviceTransportTypeBuiltIn {
-                return true
-            }
-        }
-
-        var dataSource: UInt32 = 0
-        var dsSize = UInt32(MemoryLayout<UInt32>.size)
-        var dsAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDataSource,
-            mScope: kAudioObjectPropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(deviceID, &dsAddr),
-           AudioObjectGetPropertyData(deviceID, &dsAddr, 0, nil, &dsSize, &dataSource) == noErr {
-            let internalSpeakerCode: UInt32 = 0x6973706B // 'ispk'
-            return dataSource != internalSpeakerCode
-        }
-
-        var uid: Unmanaged<CFString>?
-        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var uidAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(deviceID, &uidAddr, 0, nil, &uidSize, &uid) == noErr,
-           let uidStr = uid?.takeRetainedValue() as String? {
-            let lower = uidStr.lowercased()
-            if lower.contains("headphone") { return true }
-            if lower.contains("speaker") { return false }
-        }
-
-        var name: Unmanaged<CFString>?
-        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var nameAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(deviceID, &nameAddr, 0, nil, &nameSize, &name) == noErr,
-           let nameStr = name?.takeRetainedValue() as String? {
-            let lower = nameStr.lowercased()
-            if lower.contains("headphone") || lower.contains("airpod") { return true }
-            if lower.contains("speaker") { return false }
-        }
-
-        return false
-    }
-}
-
-// MARK: - Event-Driven Intrinsic Incoming Ringtone Monitor (Zero Polling)
-
-final class RingtoneMonitor: @unchecked Sendable {
-    var onRingingProcessChange: (@Sendable (AudioObjectID?) -> Void)?
-
-    private static let callBundlePrefixes: [String] = [
-        "com.apple.facetime",
-        "com.apple.telephonyutilities",
-        "com.apple.callservicesd",
-        "com.apple.avconferenced",
-        "com.apple.communication",
-        "us.zoom.xos",
-        "com.hnc.discord",
-        "com.microsoft.teams",
-        "com.tinyspeck.slackmacgap",
-        "net.whatsapp.whatsapp",
-        "com.cisco.webex",
-        "com.skype.skype",
-        "ru.keepcoder.telegram"
-    ]
-
-    private let queue = DispatchQueue(label: "com.vibepad.ringtonemonitor", qos: .utility)
-    private var isMonitoring: Bool = false
-    private var processListListener: AudioObjectPropertyListenerBlock?
-    private var watchedProcesses: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    private var lastReportedRingingID: AudioObjectID?
-
-    deinit {
-        stop()
-    }
-
-    func start() {
-        queue.async { [weak self] in
-            self?.startInternal()
-        }
-    }
-
-    func stop() {
-        queue.sync { [weak self] in
-            self?.stopInternal()
-        }
-    }
-
-    private func startInternal() {
-        guard !isMonitoring else { return }
-        isMonitoring = true
-
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.refreshWatchedProcesses()
-        }
-        processListListener = block
-        _ = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            queue,
-            block
-        )
-
-        refreshWatchedProcesses()
-    }
-
-    private func stopInternal() {
-        guard isMonitoring else { return }
-        isMonitoring = false
-
-        detachAllProcessListeners()
-
-        if let block = processListListener {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &addr,
-                queue,
-                block
-            )
-            processListListener = nil
-        }
-
-        if lastReportedRingingID != nil {
-            lastReportedRingingID = nil
-            DispatchQueue.main.async { [weak self] in
-                self?.onRingingProcessChange?(nil)
-            }
-        }
-    }
-
-    private func refreshWatchedProcesses() {
-        guard isMonitoring else { return }
-        detachAllProcessListeners()
-
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
-              dataSize > 0 else {
-            evaluateRingingState()
-            return
-        }
-
-        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
-        var processIDs = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &processIDs) == noErr else {
-            evaluateRingingState()
-            return
-        }
-
-        for pidObj in processIDs where pidObj != kAudioObjectUnknown {
-            guard let bundleID = bundleID(for: pidObj)?.lowercased(),
-                  Self.isCallProcess(bundleID: bundleID) else { continue }
-
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.evaluateRingingState()
-            }
-            var outAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningOutput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var inAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningInput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectAddPropertyListenerBlock(pidObj, &outAddr, queue, block)
-            _ = AudioObjectAddPropertyListenerBlock(pidObj, &inAddr, queue, block)
-            watchedProcesses[pidObj] = block
-        }
-
-        evaluateRingingState()
-    }
-
-    private func detachAllProcessListeners() {
-        var outAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var inAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningInput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        for (pidObj, block) in watchedProcesses {
-            _ = AudioObjectRemovePropertyListenerBlock(pidObj, &outAddr, queue, block)
-            _ = AudioObjectRemovePropertyListenerBlock(pidObj, &inAddr, queue, block)
-        }
-        watchedProcesses.removeAll()
-    }
-
-    private func evaluateRingingState() {
-        guard isMonitoring else { return }
-
-        var activeRinger: AudioObjectID?
-        for pidObj in watchedProcesses.keys {
-            let outputActive = boolProperty(pidObj, selector: kAudioProcessPropertyIsRunningOutput)
-            let inputActive  = boolProperty(pidObj, selector: kAudioProcessPropertyIsRunningInput)
-            if outputActive && !inputActive {
-                activeRinger = pidObj
-                break
-            }
-        }
-
-        if activeRinger != lastReportedRingingID {
-            lastReportedRingingID = activeRinger
-            let reported = activeRinger
-            DispatchQueue.main.async { [weak self] in
-                self?.onRingingProcessChange?(reported)
-            }
-        }
-    }
-
-    private func bundleID(for processObj: AudioObjectID) -> String? {
-        var cfStr: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyBundleID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(processObj, &addr, 0, nil, &size, &cfStr) == noErr,
-              let str = cfStr?.takeRetainedValue() else { return nil }
-        return str as String
-    }
-
-    private func boolProperty(_ processObj: AudioObjectID, selector: AudioObjectPropertySelector) -> Bool {
-        var val: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(processObj, &addr, 0, nil, &size, &val) == noErr else { return false }
-        return val != 0
-    }
-
-    private static func isCallProcess(bundleID: String) -> Bool {
-        callBundlePrefixes.contains { bundleID.hasPrefix($0) }
-    }
-}
-
-// MARK: - Event-Driven App Focus Monitor (CoreAudio Process Taps, Zero Polling)
-
-enum AppFocusTarget: String, CaseIterable, Identifiable, Sendable {
-    case playingNow = "playingNow"
-    case appleMusic = "appleMusic"
-    case spotify    = "spotify"
-    case youtube    = "youtube"
-
-    var id: String { rawValue }
-
-    static func fromStored(_ raw: String?) -> AppFocusTarget {
-        guard let raw else { return .playingNow }
-        return AppFocusTarget(rawValue: raw) ?? .playingNow
-    }
-
-    var title: String {
-        switch self {
-        case .playingNow: return "Playing Now"
-        case .appleMusic: return "Apple Music"
-        case .spotify:    return "Spotify"
-        case .youtube:    return "YouTube"
-        }
-    }
-
-    var shortBadge: String {
-        switch self {
-        case .playingNow: return "NOW"
-        case .appleMusic: return "MUSIC"
-        case .spotify:    return "SPOTIFY"
-        case .youtube:    return "YOUTUBE"
-        }
-    }
-
-    var shortDescription: String {
-        switch self {
-        case .playingNow: return "Locks onto whichever media app is playing"
-        case .appleMusic: return "Isolates Apple Music only"
-        case .spotify:    return "Isolates Spotify only"
-        case .youtube:    return "Isolates YouTube & browser video"
-        }
-    }
-}
-
-struct AppFocusSnapshot: Equatable, Sendable {
-    let processIDs: [AudioObjectID]
-    let activeAppLabel: String?
-
-    static let empty = AppFocusSnapshot(processIDs: [], activeAppLabel: nil)
-}
-
-/// Watches CoreAudio process objects purely via event-driven property listeners (zero polling).
-/// Only listens to processes relevant to the selected `AppFocusTarget` and tears down all
-/// listeners cleanly when App Focus is off, paused, or sleeping.
-final class AppFocusMonitor: @unchecked Sendable {
-    var onFocusChange: (@Sendable (AppFocusSnapshot) -> Void)?
-
-    private struct WatchedEntry {
-        let objID: AudioObjectID
-        let bundleID: String
-        let family: String
-        let displayLabel: String
-        let isYouTubeDedicated: Bool
-        let isDedicatedMedia: Bool
-    }
-
-    private static let appleMusicPrefixes = [
-        "com.apple.music",
-        "com.apple.amp.",
-        "com.apple.itunes"
-    ]
-
-    private static let spotifyPrefixes = [
-        "com.spotify."
-    ]
-
-    private static let browserPrefixes: [(prefix: String, family: String, label: String)] = [
-        ("com.google.chrome",           "com.google.chrome",          "CHROME"),
-        ("com.apple.safari",            "com.apple.safari",           "SAFARI"),
-        ("com.apple.webkit.gpu",        "com.apple.safari",           "SAFARI"),
-        ("com.apple.webkit.webcontent", "com.apple.safari",           "SAFARI"),
-        ("company.thebrowser.browser",  "company.thebrowser.browser", "ARC"),
-        ("company.thebrowser.dia",      "company.thebrowser.dia",     "DIA"),
-        ("com.brave.browser",           "com.brave.browser",          "BRAVE"),
-        ("org.mozilla.firefox",         "org.mozilla.firefox",        "FIREFOX"),
-        ("com.microsoft.edgemac",       "com.microsoft.edgemac",      "EDGE"),
-        ("com.operasoftware.opera",     "com.operasoftware.opera",    "OPERA"),
-        ("com.kagi.kagimacos",          "com.kagi.kagimacos",         "ORION"),
-        ("app.zen-browser",             "app.zen-browser",            "ZEN"),
-        ("com.vivaldi.vivaldi",         "com.vivaldi.vivaldi",        "VIVALDI")
-    ]
-
-    private static let dedicatedMediaKeywords = [
-        "com.spotify.",
-        "com.apple.music",
-        "com.apple.tv",
-        "com.apple.podcasts",
-        "com.apple.quicktimeplayerx",
-        "com.tidal.",
-        "com.soundcloud.",
-        "com.amazon.music",
-        "org.videolan.vlc",
-        "com.colliderli.iina",
-        "tv.plex.",
-        "youtube",
-        "ytmdesktop",
-        "ytmusic"
-    ]
-
-    private static let ignoredSystemPrefixes = [
-        "com.vibepad",
-        "com.apple.mediaremoted",
-        "com.apple.audiomxd",
-        "com.apple.controlcenter",
-        "com.apple.assistantd",
-        "com.apple.corespeech",
-        "com.apple.siri",
-        "com.apple.universalaccessd",
-        "com.apple.accessibility",
-        "com.apple.voicebankingd",
-        "com.apple.heard",
-        "com.apple.cmio.",
-        "com.apple.cloudpaird",
-        "com.apple.notificationcenterui",
-        "com.apple.systemsoundserver",
-        "com.apple.soundanalysisd",
-        "com.apple.loginwindow",
-        "com.apple.windowserver",
-        "com.apple.dock",
-        "com.apple.finder",
-        "com.apple.telephonyutilities",
-        "com.apple.callservicesd",
-        "com.apple.avconferenced",
-        "com.apple.mobilephone",
-        "com.apple.facetime",
-        "com.apple.communication",
-        "theboringteam.boringnotch"
-    ]
-
-    private let queue = DispatchQueue(label: "com.vibepad.appfocus", qos: .utility)
-    private var isMonitoring: Bool = false
-    private var target: AppFocusTarget = .playingNow
-    private var processListListener: AudioObjectPropertyListenerBlock?
-    private var watchedListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    private var watchedEntries: [WatchedEntry] = []
-    private var activeSinceByFamily: [String: CFTimeInterval] = [:]
-    private var lockedFamily: String?
-    private var lastPublished: AppFocusSnapshot = .empty
-    private var pendingDropWork: DispatchWorkItem?
-
-    deinit {
-        stop()
-    }
-
-    func start(target: AppFocusTarget) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.target = target
-            if self.isMonitoring {
-                self.lockedFamily = nil
-                self.activeSinceByFamily.removeAll()
-                self.refreshWatchedProcesses(immediateDrop: true)
-            } else {
-                self.startInternal()
-            }
-        }
-    }
-
-    func setTarget(_ newTarget: AppFocusTarget) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard self.target != newTarget else { return }
-            self.target = newTarget
-            self.lockedFamily = nil
-            self.activeSinceByFamily.removeAll()
-            if self.isMonitoring {
-                self.refreshWatchedProcesses(immediateDrop: true)
-            }
-        }
-    }
-
-    func stop() {
-        queue.sync { [weak self] in
-            self?.stopInternal()
-        }
-    }
-
-    /// Synchronous snapshot helper used for automated CoreAudio process verification.
-    func inspectCurrentTarget(_ inspectTarget: AppFocusTarget) -> (matchedCount: Int, activeSnapshot: AppFocusSnapshot) {
-        queue.sync {
-            let entries = Self.enumerateMatchingEntries(for: inspectTarget)
-            var activeFamilies = Set<String>()
-            for e in entries where Self.isOutputRunning(e.objID) {
-                activeFamilies.insert(e.family)
-            }
-            let snap = Self.selectSnapshot(
-                target: inspectTarget,
-                entries: entries,
-                activeFamilies: activeFamilies,
-                lockedFamily: nil,
-                activeSince: [:]
-            ).snapshot
-            return (entries.count, snap)
-        }
-    }
-
-    private func startInternal() {
-        guard !isMonitoring else { return }
-        isMonitoring = true
-        lockedFamily = nil
-        activeSinceByFamily.removeAll()
-
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.refreshWatchedProcesses(immediateDrop: false)
-        }
-        processListListener = block
-        _ = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            queue,
-            block
-        )
-
-        refreshWatchedProcesses(immediateDrop: true)
-    }
-
-    private func stopInternal() {
-        pendingDropWork?.cancel()
-        pendingDropWork = nil
-
-        guard isMonitoring else { return }
-        isMonitoring = false
-
-        detachAllProcessListeners()
-        watchedEntries.removeAll()
-        activeSinceByFamily.removeAll()
-        lockedFamily = nil
-
-        if let block = processListListener {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectRemovePropertyListenerBlock(
-                AudioObjectID(kAudioObjectSystemObject),
-                &addr,
-                queue,
-                block
-            )
-            processListListener = nil
-        }
-
-        if lastPublished != .empty {
-            lastPublished = .empty
-            DispatchQueue.main.async { [weak self] in
-                self?.onFocusChange?(.empty)
-            }
-        }
-    }
-
-    private func refreshWatchedProcesses(immediateDrop: Bool) {
-        guard isMonitoring else { return }
-        detachAllProcessListeners()
-
-        let entries = Self.enumerateMatchingEntries(for: target)
-        watchedEntries = entries
-
-        var outAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        for entry in entries {
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.evaluateActiveFocus(immediateDrop: false)
-            }
-            _ = AudioObjectAddPropertyListenerBlock(entry.objID, &outAddr, queue, block)
-            watchedListeners[entry.objID] = block
-        }
-
-        evaluateActiveFocus(immediateDrop: immediateDrop)
-    }
-
-    private func detachAllProcessListeners() {
-        var outAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        for (pidObj, block) in watchedListeners {
-            _ = AudioObjectRemovePropertyListenerBlock(pidObj, &outAddr, queue, block)
-        }
-        watchedListeners.removeAll()
-    }
-
-    private func evaluateActiveFocus(immediateDrop: Bool) {
-        guard isMonitoring else { return }
-
-        let now = CACurrentMediaTime()
-        var activeFamilies = Set<String>()
-        for entry in watchedEntries {
-            if Self.isOutputRunning(entry.objID) {
-                activeFamilies.insert(entry.family)
-            }
-        }
-
-        for fam in activeFamilies where activeSinceByFamily[fam] == nil {
-            activeSinceByFamily[fam] = now
-        }
-        activeSinceByFamily = activeSinceByFamily.filter { activeFamilies.contains($0.key) }
-
-        let selection = Self.selectSnapshot(
-            target: target,
-            entries: watchedEntries,
-            activeFamilies: activeFamilies,
-            lockedFamily: lockedFamily,
-            activeSince: activeSinceByFamily
-        )
-        lockedFamily = selection.winningFamily
-        let snap = selection.snapshot
-
-        if !snap.processIDs.isEmpty {
-            // Instant wakeup on play or app switch (zero latency)
-            pendingDropWork?.cancel()
-            pendingDropWork = nil
-            publishIfChanged(snap)
-        } else if immediateDrop || lastPublished.processIDs.isEmpty {
-            pendingDropWork?.cancel()
-            pendingDropWork = nil
-            publishIfChanged(.empty)
-        } else {
-            // Debounce brief track-skip pauses (1.8 s) before tearing down the tap for 0% idle CPU
-            guard pendingDropWork == nil else { return }
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.isMonitoring else { return }
-                self.pendingDropWork = nil
-                self.lockedFamily = nil
-                self.publishIfChanged(.empty)
-            }
-            pendingDropWork = work
-            queue.asyncAfter(deadline: .now() + 1.8, execute: work)
-        }
-    }
-
-    private func publishIfChanged(_ snapshot: AppFocusSnapshot) {
-        guard snapshot != lastPublished else { return }
-        lastPublished = snapshot
-        let out = snapshot
-        DispatchQueue.main.async { [weak self] in
-            self?.onFocusChange?(out)
-        }
-    }
-
-    private static func selectSnapshot(
-        target: AppFocusTarget,
-        entries: [WatchedEntry],
-        activeFamilies: Set<String>,
-        lockedFamily: String?,
-        activeSince: [String: CFTimeInterval]
-    ) -> (snapshot: AppFocusSnapshot, winningFamily: String?) {
-        guard !entries.isEmpty, !activeFamilies.isEmpty else {
-            return (.empty, nil)
-        }
-
-        switch target {
-        case .appleMusic, .spotify:
-            let ids = entries.map(\.objID).sorted()
-            return (AppFocusSnapshot(processIDs: ids, activeAppLabel: target.shortBadge), entries.first?.family)
-
-        case .youtube:
-            // Tier 1: Dedicated YouTube / YouTube Music app or PWA currently playing
-            let dedicatedActive = entries.filter { $0.isYouTubeDedicated && activeFamilies.contains($0.family) }
-            if let fam = dedicatedActive.first?.family {
-                let ids = entries.filter { $0.family == fam }.map(\.objID).sorted()
-                return (AppFocusSnapshot(processIDs: ids, activeAppLabel: "YOUTUBE"), fam)
-            }
-            // Tier 2: Active browser playing YouTube (keep locked browser if still playing, else newest active)
-            let chosenFam: String
-            if let locked = lockedFamily, activeFamilies.contains(locked) {
-                chosenFam = locked
-            } else {
-                chosenFam = activeFamilies.max { (activeSince[$0] ?? 0) < (activeSince[$1] ?? 0) } ?? activeFamilies.first!
-            }
-            let famEntries = entries.filter { $0.family == chosenFam }
-            let ids = famEntries.map(\.objID).sorted()
-            return (AppFocusSnapshot(processIDs: ids, activeAppLabel: "YOUTUBE"), chosenFam)
-
-        case .playingNow:
-            // Stay locked on the currently playing app until it stops; otherwise prefer dedicated media / newest active
-            let chosenFam: String
-            if let locked = lockedFamily, activeFamilies.contains(locked) {
-                chosenFam = locked
-            } else {
-                chosenFam = activeFamilies.max { lhs, rhs in
-                    let lhsMedia = entries.contains { $0.family == lhs && $0.isDedicatedMedia }
-                    let rhsMedia = entries.contains { $0.family == rhs && $0.isDedicatedMedia }
-                    if lhsMedia != rhsMedia { return !lhsMedia && rhsMedia }
-                    return (activeSince[lhs] ?? 0) < (activeSince[rhs] ?? 0)
-                } ?? activeFamilies.first!
-            }
-            let famEntries = entries.filter { $0.family == chosenFam }
-            let ids = famEntries.map(\.objID).sorted()
-            let label = famEntries.first?.displayLabel ?? "MEDIA"
-            return (AppFocusSnapshot(processIDs: ids, activeAppLabel: label), chosenFam)
-        }
-    }
-
-    private static func enumerateMatchingEntries(for target: AppFocusTarget) -> [WatchedEntry] {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyProcessObjectList,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
-              dataSize > 0 else { return [] }
-
-        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
-        var processIDs = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &processIDs) == noErr else {
-            return []
-        }
-
-        var results: [WatchedEntry] = []
-        results.reserveCapacity(12)
-
-        for objID in processIDs where objID != kAudioObjectUnknown {
-            guard let rawBundle = bundleID(for: objID), !rawBundle.isEmpty else { continue }
-            let bid = rawBundle.lowercased()
-            if isIgnoredSystemProcess(bid) { continue }
-
-            let pid = processPID(for: objID)
-            let appName = pid > 0 ? (NSRunningApplication(processIdentifier: pid)?.localizedName ?? "") : ""
-            let lowerName = appName.lowercased()
-
-            switch target {
-            case .appleMusic:
-                guard appleMusicPrefixes.contains(where: { bid.hasPrefix($0) }) else { continue }
-                results.append(WatchedEntry(
-                    objID: objID, bundleID: bid, family: "com.apple.music",
-                    displayLabel: "MUSIC", isYouTubeDedicated: false, isDedicatedMedia: true
-                ))
-
-            case .spotify:
-                guard spotifyPrefixes.contains(where: { bid.hasPrefix($0) }) else { continue }
-                results.append(WatchedEntry(
-                    objID: objID, bundleID: bid, family: "com.spotify.client",
-                    displayLabel: "SPOTIFY", isYouTubeDedicated: false, isDedicatedMedia: true
-                ))
-
-            case .youtube:
-                let isDedicatedYT = bid.contains("youtube") || bid.contains("ytmdesktop") || bid.contains("ytmusic") || lowerName.contains("youtube")
-                if isDedicatedYT {
-                    results.append(WatchedEntry(
-                        objID: objID, bundleID: bid, family: "youtube:\(bid)",
-                        displayLabel: "YOUTUBE", isYouTubeDedicated: true, isDedicatedMedia: true
-                    ))
-                } else if let browser = browserFamily(for: bid) {
-                    results.append(WatchedEntry(
-                        objID: objID, bundleID: bid, family: browser.family,
-                        displayLabel: browser.label, isYouTubeDedicated: false, isDedicatedMedia: false
-                    ))
-                }
-
-            case .playingNow:
-                let family: String
-                let label: String
-                if appleMusicPrefixes.contains(where: { bid.hasPrefix($0) }) {
-                    family = "com.apple.music"; label = "MUSIC"
-                } else if spotifyPrefixes.contains(where: { bid.hasPrefix($0) }) {
-                    family = "com.spotify.client"; label = "SPOTIFY"
-                } else if bid.contains("youtube") || bid.contains("ytmdesktop") || bid.contains("ytmusic") || lowerName.contains("youtube") {
-                    family = "youtube:\(bid)"; label = "YOUTUBE"
-                } else if let browser = browserFamily(for: bid) {
-                    family = browser.family; label = browser.label
-                } else {
-                    family = canonicalFamily(for: bid)
-                    label = cleanShortLabel(appName: appName, bundleID: bid)
-                }
-                let isMedia = dedicatedMediaKeywords.contains(where: { bid.contains($0) }) || lowerName.contains("youtube") || lowerName.contains("music")
-                results.append(WatchedEntry(
-                    objID: objID, bundleID: bid, family: family,
-                    displayLabel: label, isYouTubeDedicated: false, isDedicatedMedia: isMedia
-                ))
-            }
-        }
-        return results
-    }
-
-    private static func browserFamily(for bid: String) -> (family: String, label: String)? {
-        for item in browserPrefixes where bid.hasPrefix(item.prefix) {
-            return (item.family, item.label)
-        }
-        return nil
-    }
-
-    private static func canonicalFamily(for bid: String) -> String {
-        let parts = bid.split(separator: ".")
-        if parts.count >= 3 {
-            return parts.prefix(3).joined(separator: ".")
-        }
-        return bid
-    }
-
-    private static func cleanShortLabel(appName: String, bundleID: String) -> String {
-        let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            return String(trimmed.uppercased().prefix(10))
-        }
-        let last = bundleID.split(separator: ".").last.map(String.init) ?? "MEDIA"
-        return String(last.uppercased().prefix(10))
-    }
-
-    private static func isIgnoredSystemProcess(_ bid: String) -> Bool {
-        ignoredSystemPrefixes.contains { bid.hasPrefix($0) }
-    }
-
-    private static func bundleID(for processObj: AudioObjectID) -> String? {
-        var cfStr: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyBundleID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(processObj, &addr, 0, nil, &size, &cfStr) == noErr,
-              let str = cfStr?.takeRetainedValue() else { return nil }
-        return str as String
-    }
-
-    private static func processPID(for processObj: AudioObjectID) -> pid_t {
-        var pid: pid_t = 0
-        var size = UInt32(MemoryLayout<pid_t>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyPID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(processObj, &addr, 0, nil, &size, &pid) == noErr else { return 0 }
-        return pid
-    }
-
-    private static func isOutputRunning(_ processObj: AudioObjectID) -> Bool {
-        var val: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(processObj, &addr, 0, nil, &size, &val) == noErr else { return false }
-        return val != 0
-    }
-}
-
-// MARK: - System Audio Analyzer & Peak Vocal Articulation DSP
+// MARK: - System Audio Analyzer & V5 Single-Pass DSP Engine
 
 final class AudioAnalyzer: @unchecked Sendable {
-
-    private static let zeroSpectrum: [Float] = Array(repeating: 0, count: 21)
 
     // Callbacks
     var onTactileFrame: (@Sendable (TactileFrame) -> Void)?
     var onStateChange: (@Sendable (CaptureState) -> Void)?
 
+    /// Optional VibeLink reference for #107 Taptic chassis self-echo blanking.
+    weak var vibeLink: VibeLinkCoordinator?
+
     // Core Audio Tap & Aggregate Device handles (System Audio mode)
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
+    private var rawSampleRate: Double = 48_000.0
+    private var decimationFactor: Int = 1
     private var sampleRate: Double = 48_000.0
+    private var inputPCMFormat: PCMInputFormat = .float32
     private var usesFallbackOutputSubdevice: Bool = false
     private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private var currentTargetProcessIDs: [AudioObjectID]?
     private var currentTapLabel: String = "VibePAD System Audio Tap"
 
-    // Live Mic Core Audio Input handles (Live Mic mode — zero AVAudioEngine overhead)
+    // Live Mic Core Audio Input handles
     private var liveMicMode: Bool = false
     private var micDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
     private var micIOProcID: AudioDeviceIOProcID?
@@ -1384,19 +328,27 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var micCalibrationSumRMS: Float = 0
     private var micCalibrationCount: Int = 0
     private var micNoiseFloorRMS: Float = 0.0012
+    private var micMinFloorWindow: Float = 0.08
+    private var micMinFloorTimer: Float = 0
     private var micSmoothRMS: Float = 0.002
     private var prevMicBroadband: Float = 0
     private var lastClapOnsetTime: CFTimeInterval = 0
     private var pendingMicClapStrength: Float = 0
 
-    // Dual-resolution FFT geometry (zero allocations per tick):
-    // - 2048-pt (42.6 ms, 23.4 Hz/bin): ultra-sharp sub-bass & fine HPS/Harmonic-Comb vocal pitch
-    // - 1024-pt (21.3 ms, 46.9 Hz/bin): razor-sharp phoneme window matching nospeaker's 25 ms speech frames
-    // - 256-pt inverse FFT (0..6 kHz -> 12 kHz fs) + Order-14 LPC evaluated on 512-pt (23.4 Hz/bin) curve
+    // Preallocated IOProc PCM decode scratch (AA-2, zero heap allocs on real-time audio thread)
+    private var pcmDecodeScratch: [Float] = [Float](repeating: 0, count: 16_384)
+    private var pcmDecodeScratchR: [Float] = [Float](repeating: 0, count: 8_192)
+
+    // Dual/Triple-resolution FFT geometry (zero allocations per tick):
+    // - 2048-pt (42.6 ms, 23.4 Hz/bin): sub-bass + Phase-Vocoder < 1.5 Hz 808 pitch + fine vocal comb
+    // - 1024-pt (21.3 ms, 46.9 Hz/bin): crisp phoneme LPC & sibilance timing
+    // - 512-pt  (10.7 ms, 93.8 Hz/bin): #100 ultra-low-lag kick/snare/clap transient window
     private let fftSize = 2048
     private let log2N: vDSP_Length = 11
     private let vocalFFTSize = 1024
     private let log2VocalN: vDSP_Length = 10
+    private let fastFFTSize = 512
+    private let log2FastN: vDSP_Length = 9
     private let acfFFTSize = 256
     private let log2AcfN: vDSP_Length = 8
     private let evalFFTSize = 512
@@ -1411,18 +363,23 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var stateLock = os_unfair_lock()
     private var isRunning: Bool = false
     private var isSleeping: Bool = false
+    private var liveMicRequestGeneration: UInt64 = 0 // AA-3 race guard
     private var vocalModeEnabled: Bool = false
     private var cinemaModeEnabled: Bool = false
+    private var sideFFTEnabled: Bool = true
     private var ringtoneModeEnabled: Bool = false
+    private var liveMicFilterMode: LiveMicFilterMode = .musicAndClaps
     private var spectrumEnabled: Bool = false
     private var visualMode: DSPVisualMode = .bass
     private var lastNonSilentTime: CFTimeInterval = 0
     private var latestInputRMS: Float = 0
-    private let silenceThresholdRMS: Float = 0.0012 // ~ -58 dBFS
+    private var outroBelowReleaseTime: Float = 0 // #2 Fade-Out Outro Hysteresis
     private let wakeThresholdRMS: Float = 0.0016
+    private let silenceThresholdRMS: Float = 0.0012
+    private let releaseThresholdRMS: Float = 0.00095
     private let silenceSleepDelay: CFTimeInterval = 2.5
 
-    // Preallocated vDSP FFT & Hybrid Harmonic-Comb / LPC buffers (zero allocations in hot path)
+    // Preallocated vDSP FFT & Hybrid Harmonic-Comb / LPC buffers
     private var fftSetup2048: FFTSetup?
     private var fftSetup1024: FFTSetup?
     private var fftSetup512: FFTSetup?
@@ -1430,24 +387,43 @@ final class AudioAnalyzer: @unchecked Sendable {
 
     private var hann2048: [Float]
     private var hann1024: [Float]
+    private var hann512: [Float]
     private var timeBuffer: [Float]
     private var sideTimeBuffer: [Float]
     private var windowed2048: [Float]
     private var windowed1024: [Float]
+    private var windowed512: [Float]
     private var real2048: [Float]
     private var imag2048: [Float]
+    private var power2048: [Float]
     private var magnitudes: [Float]
+    private var sidePower2048: [Float]
     private var sideMagnitudes: [Float]
+
+    // #100 Fast 512-pt (10.7 ms) transient buffers
+    private var fastReal512: [Float]
+    private var fastImag512: [Float]
+    private var fastPower512: [Float]
+
+    // #94 Phase-Vocoder low-bin previous phases (bins 0..<16 covering 0..375 Hz)
+    private var prevLowPhase: [Double] = [Double](repeating: 0, count: 16)
+    private var hasPrevLowPhase: Bool = false
+    private var prevPeak808Bin: Int = -1
+    private var smooth808Hz: Double = 78.0
+    private var prev808RawHz: Double = 78.0
+    private var logDrumGlideHzOut: Double = 0
+    private var prevBrickwallCentroid: Double = 900.0
+    private var ambientLFOPhase: Double = 0
 
     // 1024-pt (21.3 ms) sharp phoneme Mid/Side buffers
     private var real1024: [Float]
     private var imag1024: [Float]
     private var vocalMidMag1024: [Float]
     private var vocalSideMag1024: [Float]
-    private var centerVocalFine: [Float]      // 256 bins at 23.4 Hz spacing (0..6 kHz)
-    private var centerVocalPhoneme: [Float]   // 128 bins at 46.9 Hz spacing (0..6 kHz, 21.3 ms sharp!)
+    private var centerVocalFine: [Float]
+    private var centerVocalPhoneme: [Float]
 
-    // 512-pt Aliasing-Free Boersma Pitch ACF + 256-pt Phoneme LPC + Harmonic-Comb Fusion buffers
+    // 512-pt Boersma Pitch ACF + 256-pt Phoneme LPC + Harmonic-Comb Fusion buffers
     private var acfReal512: [Float]
     private var acfImag512: [Float]
     private var pitchACF512: [Float]
@@ -1461,22 +437,25 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var evalImag512: [Float]
     private var lpcAPad512: [Float]
     private var lpcMagSq512: [Float]
-    private var lpcEnvelope: [Float]          // 256 bins (0..6 kHz at 23.4 Hz)
-    private var harmonicEnvelope: [Float]     // 256 bins (pre-emphasized k*f0 harmonic comb)
-    private var fusedFormantEnvelope: [Float] // 256 bins (Harmonic-Comb + LPC fusion!)
-    private var peakFreqs: [Double]           // Fixed-capacity ordered peak scratch (16)
+    private var lpcEnvelope: [Float]
+    private var harmonicEnvelope: [Float]
+    private var fusedFormantEnvelope: [Float]
+    private var peakFreqs: [Double]
     private var peakAmps: [Float]
     private var peakSharps: [Float]
 
-    // Zero-lag 3-frame median filters (reset cleanly on fresh voiced syllable onsets)
+    // Zero-lag 3-frame median filters
     private var medF0 = Median3(165.0)
     private var medF1 = Median3(500.0)
     private var medF2 = Median3(1550.0)
     private var medF3 = Median3(2650.0)
     private var wasVoicedPrev: Bool = false
 
-    // Adaptive AGC & onset detection state (touched only on dspQueue)
+    // Adaptive AGC & onset detection state (dspQueue only, all dt-invariant #93)
+    private var lastTickTimestamp: CFTimeInterval = -1
+    private var fastAGCUntilTime: CFTimeInterval = -1 // #101 track transition fast AGC
     private var agcPeak: Float = 0.04
+    private var quietPostDropElapsed: Float = 0.0
     private var vocalAgcPeak: Float = 0.018
     private var cinemaAgcPeak: Float = 0.055
     private var ringtoneAgcPeak: Float = 0.025
@@ -1485,8 +464,10 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var rhythmAvg: Float = 0.001
     private var vocalAvg: Float = 0.001
     private var cinemaImpactAvg: Float = 0.002
+    private var cinemaBroadbandPrev: Float = 0
     private var ringtoneAvg: Float = 0.001
     private var prevKickVal: Float = 0
+    private var prevFastKickVal: Float = 0
     private var prevRhythmVal: Float = 0
     private var prevVocalVal: Float = 0
     private var prevConsonantVal: Float = 0
@@ -1499,6 +480,7 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var lastCinemaImpactTime: CFTimeInterval = 0
     private var lastRingtoneOnsetTime: CFTimeInterval = 0
     private var smoothDialogGate: Float = 0.0
+    private var plosiveHoldTime: Float = 0.0 // #103 P/B plosive duration discriminator
     private var smoothCentroidHz: Double = 78.0
     private var trackedF0: Double = 165.0
     private var trackedF1: Double = 500.0
@@ -1507,13 +489,24 @@ final class AudioAnalyzer: @unchecked Sendable {
     private var smoothRingtoneCentroid: Float = 0.5
     private var visualBars: [Float] = Array(repeating: 0, count: 21)
 
-    // V4 Drop-Bloom (~2.5 s rolling contrast) & Mid-Harmony state (touched only on dspQueue)
+    // Drop-Bloom & Mid-Harmony state (AA-4 improved warmup & dual-stage AGC)
     private var midAgcPeak: Float = 0.025
     private var shortDropEnergy: Float = 0.0
-    private var longDropBaseline: Float = 0.25
+    private var longDropBaseline: Float = 0.12
     private var dropBloomValue: Float = 0.0
     private var dropWarmupFrames: Int = 0
     private var lastDropBloomTime: CFTimeInterval = 0
+
+    // V5 Integrated DSP Modules (Zero-Allocation Value Types, dspQueue only)
+    private var beatGrid = BeatGridTracker()
+    private var dropDynamics = DropAndDynamicsTracker()
+    private var studioDSP = StudioAccessoryDSP()
+    private var vibratoTracker = VibratoTracker()
+    private var intelligence = VibeIntelligence()
+
+    // Real AudioAnalyzer + TinyML runtime telemetry (updated on dspQueue, read under stateLock)
+    private var avgDSPComputeMs: Double = 0
+    private var latestAudioTelemetry = AudioAnalyzerTelemetry()
 
     init() {
         let half2048 = fftSize / 2
@@ -1528,14 +521,22 @@ final class AudioAnalyzer: @unchecked Sendable {
 
         self.hann2048             = [Float](repeating: 0, count: fftSize)
         self.hann1024             = [Float](repeating: 0, count: vocalFFTSize)
+        self.hann512              = [Float](repeating: 0, count: fastFFTSize)
         self.timeBuffer           = [Float](repeating: 0, count: fftSize)
         self.sideTimeBuffer       = [Float](repeating: 0, count: fftSize)
         self.windowed2048         = [Float](repeating: 0, count: fftSize)
         self.windowed1024         = [Float](repeating: 0, count: vocalFFTSize)
+        self.windowed512          = [Float](repeating: 0, count: fastFFTSize)
         self.real2048             = [Float](repeating: 0, count: half2048)
         self.imag2048             = [Float](repeating: 0, count: half2048)
+        self.power2048            = [Float](repeating: 0, count: half2048)
         self.magnitudes           = [Float](repeating: 0, count: half2048)
+        self.sidePower2048        = [Float](repeating: 0, count: half2048)
         self.sideMagnitudes       = [Float](repeating: 0, count: half2048)
+
+        self.fastReal512          = [Float](repeating: 0, count: half512)
+        self.fastImag512          = [Float](repeating: 0, count: half512)
+        self.fastPower512         = [Float](repeating: 0, count: half512)
 
         self.real1024             = [Float](repeating: 0, count: half1024)
         self.imag1024             = [Float](repeating: 0, count: half1024)
@@ -1566,6 +567,7 @@ final class AudioAnalyzer: @unchecked Sendable {
 
         vDSP_hann_window(&hann2048, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
         vDSP_hann_window(&hann1024, vDSP_Length(vocalFFTSize), Int32(vDSP_HANN_NORM))
+        vDSP_hann_window(&hann512, vDSP_Length(fastFFTSize), Int32(vDSP_HANN_NORM))
     }
 
     deinit {
@@ -1576,26 +578,113 @@ final class AudioAnalyzer: @unchecked Sendable {
         if let s = fftSetup256  { vDSP_destroy_fftsetup(s) }
     }
 
+    // MARK: - Sample-Rate Decimation & PCM Decode Helpers (AA-1, AA-2)
+
+    static func decimationFactor(for sampleRate: Double) -> Int {
+        guard sampleRate.isFinite else { return 1 }
+        if sampleRate > 128_000.0 { return 4 }
+        if sampleRate > 64_000.0  { return 2 }
+        return 1
+    }
+
+    /// Decodes Float32, signed Int16, or signed Int32 PCM buffers into normalized `[-4, 4]` Float samples
+    /// with zero heap allocations (AA-2).
+    static func decodePCMToFloat(
+        rawData: UnsafeRawPointer,
+        byteSize: Int,
+        format: PCMInputFormat,
+        dest: inout [Float]
+    ) -> Int {
+        guard byteSize > 0, !dest.isEmpty else { return 0 }
+        switch format {
+        case .float32:
+            let count = min(dest.count, byteSize / MemoryLayout<Float>.size)
+            guard count > 0 else { return 0 }
+            let ptr = rawData.assumingMemoryBound(to: Float.self)
+            for i in 0..<count {
+                let v = ptr[i]
+                dest[i] = v.isFinite ? max(-4.0, min(4.0, v)) : 0
+            }
+            return count
+
+        case .int16:
+            let count = min(dest.count, byteSize / MemoryLayout<Int16>.size)
+            guard count > 0 else { return 0 }
+            let ptr = rawData.assumingMemoryBound(to: Int16.self)
+            dest.withUnsafeMutableBufferPointer { dst in
+                vDSP_vflt16(ptr, 1, dst.baseAddress!, 1, vDSP_Length(count))
+                var scale: Float = 1.0 / 32768.0
+                vDSP_vsmul(dst.baseAddress!, 1, &scale, dst.baseAddress!, 1, vDSP_Length(count))
+            }
+            return count
+
+        case .int32:
+            let count = min(dest.count, byteSize / MemoryLayout<Int32>.size)
+            guard count > 0 else { return 0 }
+            let ptr = rawData.assumingMemoryBound(to: Int32.self)
+            dest.withUnsafeMutableBufferPointer { dst in
+                vDSP_vflt32(ptr, 1, dst.baseAddress!, 1, vDSP_Length(count))
+                var scale: Float = 1.0 / 2147483648.0
+                vDSP_vsmul(dst.baseAddress!, 1, &scale, dst.baseAddress!, 1, vDSP_Length(count))
+            }
+            return count
+        }
+    }
+
     // MARK: - Configuration & Lifecycle
 
-    func configure(vocalEnabled: Bool, cinemaEnabled: Bool = false, ringtoneMode: Bool = false, visualMode: DSPVisualMode) {
+    func configure(
+        vocalEnabled: Bool,
+        cinemaEnabled: Bool = false,
+        ringtoneMode: Bool = false,
+        sideFFTEnabled: Bool = true,
+        liveMicFilter: LiveMicFilterMode = .musicAndClaps,
+        visualMode: DSPVisualMode
+    ) {
         os_unfair_lock_lock(&stateLock)
         self.vocalModeEnabled = vocalEnabled
         self.cinemaModeEnabled = cinemaEnabled
         self.ringtoneModeEnabled = ringtoneMode
+        self.sideFFTEnabled = sideFFTEnabled || vocalEnabled || cinemaEnabled
+        self.liveMicFilterMode = liveMicFilter
         self.visualMode = visualMode
         os_unfair_lock_unlock(&stateLock)
     }
 
-    /// Enables 21-bar spectrum computation ONLY while the menu popover is visible (saves CPU & allocations).
     func setSpectrumEnabled(_ enabled: Bool) {
         os_unfair_lock_lock(&stateLock)
         self.spectrumEnabled = enabled
         os_unfair_lock_unlock(&stateLock)
     }
 
-    /// Lightweight first-launch permission probe: triggers macOS's "System Audio Recording Only" prompt
-    /// (if not yet decided) and immediately releases the probe tap without keeping any audio device open.
+    func updateTasteProfile(_ profile: VibeTasteProfile) {
+        dspQueue.async { [weak self] in
+            self?.intelligence.tasteProfile = profile
+        }
+    }
+
+    /// #101 Track-Skip / Scrub / Automix Crossfade handshake.
+    func notifyTrackTransition(isCrossfade: Bool) {
+        let now = CACurrentMediaTime()
+        dspQueue.async { [weak self] in
+            guard let self else { return }
+            self.fastAGCUntilTime = now + 0.080
+            if isCrossfade {
+                self.beatGrid.softenForTransition()
+            } else {
+                self.beatGrid.reset()
+                self.dropDynamics.reset()
+            }
+        }
+    }
+
+    /// Queries the current BeatGridTracker's predicted next beat & subdivisions (for `Vibe Rhythm` & #75).
+    func nextPredictedBeatTime(after time: Double) -> Double? {
+        dspQueue.sync {
+            beatGrid.nextPredictedBeatTime(after: time)
+        }
+    }
+
     static func probeSystemAudioPermission() -> (granted: Bool, message: String?) {
         guard #available(macOS 14.2, *) else {
             return (false, "macOS 14.2+ required for driverless audio capture.")
@@ -1619,26 +708,46 @@ final class AudioAnalyzer: @unchecked Sendable {
     }
 
     func start(targetProcessIDs: [AudioObjectID]? = nil, tapLabel: String = "VibePAD System Audio Tap") {
+        os_unfair_lock_lock(&stateLock)
+        liveMicRequestGeneration &+= 1 // AA-3: invalidate any pending mic permission callback
+        os_unfair_lock_unlock(&stateLock)
+
         let idsCopy = targetProcessIDs
         dspQueue.async { [weak self] in
             self?.startInternal(targetProcessIDs: idsCopy, tapLabel: tapLabel)
         }
     }
 
-    /// Starts real-time CoreAudio Live Mic input with automatic 0.5 s room noise-floor calibration
-    /// and Clap / Tap-Beat trigger detection. Automatically requests macOS microphone permission if needed.
     func startLiveMic() {
+        os_unfair_lock_lock(&stateLock)
+        liveMicRequestGeneration &+= 1
+        let gen = liveMicRequestGeneration
+        os_unfair_lock_unlock(&stateLock)
+
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         switch auth {
         case .authorized:
             dspQueue.async { [weak self] in
-                self?.startLiveMicInternal()
+                guard let self else { return }
+                os_unfair_lock_lock(&self.stateLock)
+                let stillCurrent = (self.liveMicRequestGeneration == gen)
+                os_unfair_lock_unlock(&self.stateLock)
+                guard stillCurrent else { return }
+                self.startLiveMicInternal()
             }
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 guard let self else { return }
+                os_unfair_lock_lock(&self.stateLock)
+                let stillCurrent = (self.liveMicRequestGeneration == gen)
+                os_unfair_lock_unlock(&self.stateLock)
+                guard stillCurrent else { return } // AA-3: user cancelled/stopped before granting!
                 if granted {
                     self.dspQueue.async {
+                        os_unfair_lock_lock(&self.stateLock)
+                        let ok = (self.liveMicRequestGeneration == gen)
+                        os_unfair_lock_unlock(&self.stateLock)
+                        guard ok else { return }
                         self.startLiveMicInternal()
                     }
                 } else {
@@ -1648,19 +757,32 @@ final class AudioAnalyzer: @unchecked Sendable {
         case .denied, .restricted:
             emitState(.error("Microphone permission required for Live Mic. Enable VibePAD in System Settings → Privacy & Security → Microphone."))
         @unknown default:
-            emitState(.error("Microphone access unavailable on this Mac."))
+            emitState(.error("Microphone permission unavailable."))
         }
     }
 
     func stop() {
+        os_unfair_lock_lock(&stateLock)
+        liveMicRequestGeneration &+= 1 // AA-3: cancel any pending requestAccess callback
+        os_unfair_lock_unlock(&stateLock)
+
         dspQueue.sync { [weak self] in
             self?.stopInternal(notifyStopped: true)
         }
     }
 
+    private func updateEffectiveSampleRate(_ rawSR: Double) {
+        let safeSR = (rawSR.isFinite && rawSR >= 8_000 && rawSR <= 384_000) ? rawSR : 48_000.0
+        let decim = Self.decimationFactor(for: safeSR)
+        rawSampleRate = safeSR
+        decimationFactor = decim
+        sampleRate = safeSR / Double(decim)
+    }
+
     private func startInternal(targetProcessIDs: [AudioObjectID]?, tapLabel: String) {
         stopInternal(notifyStopped: false)
         liveMicMode = false
+        inputPCMFormat = .float32
         currentTargetProcessIDs = targetProcessIDs
         currentTapLabel = tapLabel
 
@@ -1674,6 +796,7 @@ final class AudioAnalyzer: @unchecked Sendable {
                 isSleeping = false
                 lastNonSilentTime = CACurrentMediaTime()
                 latestInputRMS = 0
+                outroBelowReleaseTime = 0
                 os_unfair_lock_unlock(&stateLock)
 
                 startTickTimer()
@@ -1703,10 +826,13 @@ final class AudioAnalyzer: @unchecked Sendable {
             isSleeping = false
             lastNonSilentTime = now
             latestInputRMS = 0
+            outroBelowReleaseTime = 0
             micCalibrationEndTime = now + 0.50
             micCalibrationSumRMS = 0
             micCalibrationCount = 0
             micNoiseFloorRMS = silenceThresholdRMS
+            micMinFloorWindow = 0.08
+            micMinFloorTimer = 0
             micSmoothRMS = silenceThresholdRMS * 1.5
             pendingMicClapStrength = 0
             os_unfair_lock_unlock(&stateLock)
@@ -1740,26 +866,19 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
     }
 
-    // MARK: - Core Audio Live Mic Input Setup (Auto-Rebinds on AirPods / Mic Switch)
+    // MARK: - Core Audio Live Mic Input Setup (#124 AirPods Stereo Protection + AA-2 Format Detection)
 
     private func setupCoreAudioLiveMic() throws {
-        var devID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devID)
-        guard status == noErr, devID != kAudioObjectUnknown else {
+        let devID = selectPreferredMicDeviceID()
+        guard devID != kAudioObjectUnknown else {
             throw NSError(
                 domain: "VibePAD.Audio",
-                code: Int(status),
+                code: -1,
                 userInfo: [NSLocalizedDescriptionKey: "No microphone input device detected."]
             )
         }
 
-        // Read hardware sample rate safely
+        // AA-2: Detect Float32 / Int16 / Int32 PCM format & sample rate
         var inputASBD = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         var asbdAddr = AudioObjectPropertyAddress(
@@ -1767,10 +886,25 @@ final class AudioAnalyzer: @unchecked Sendable {
             mScope: kAudioDevicePropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain
         )
-        if AudioObjectGetPropertyData(devID, &asbdAddr, 0, nil, &asbdSize, &inputASBD) == noErr,
-           inputASBD.mSampleRate > 8000 {
-            self.sampleRate = inputASBD.mSampleRate
+        if AudioObjectGetPropertyData(devID, &asbdAddr, 0, nil, &asbdSize, &inputASBD) == noErr {
+            let isFloat = (inputASBD.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            let isSignedInt = (inputASBD.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+            if isFloat {
+                inputPCMFormat = .float32
+            } else if isSignedInt && inputASBD.mBitsPerChannel == 16 {
+                inputPCMFormat = .int16
+            } else if isSignedInt && inputASBD.mBitsPerChannel == 32 {
+                inputPCMFormat = .int32
+            } else {
+                inputPCMFormat = .float32
+            }
+            if inputASBD.mSampleRate > 8000 {
+                updateEffectiveSampleRate(inputASBD.mSampleRate)
+            } else {
+                updateEffectiveSampleRate(48_000.0)
+            }
         } else {
+            inputPCMFormat = .float32
             var nomSR: Float64 = 48_000.0
             var srSize = UInt32(MemoryLayout<Float64>.size)
             var srAddr = AudioObjectPropertyAddress(
@@ -1779,9 +913,9 @@ final class AudioAnalyzer: @unchecked Sendable {
                 mElement: kAudioObjectPropertyElementMain
             )
             if AudioObjectGetPropertyData(devID, &srAddr, 0, nil, &srSize, &nomSR) == noErr, nomSR > 8000 {
-                self.sampleRate = nomSR
+                updateEffectiveSampleRate(nomSR)
             } else {
-                self.sampleRate = 48_000.0
+                updateEffectiveSampleRate(48_000.0)
             }
         }
 
@@ -1810,6 +944,94 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
 
         installDefaultInputListener()
+    }
+
+    /// #124 Live Mic AirPods Stereo Protection: if Bluetooth headphones are the active output AND
+    /// the default input is Bluetooth, pick the MacBook's built-in microphone so macOS never drops
+    /// AirPods playback into muffled 16 kHz Hands-Free Profile (HFP).
+    private func selectPreferredMicDeviceID() -> AudioDeviceID {
+        var defaultIn = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var inAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &inAddr, 0, nil, &size, &defaultIn)
+
+        var defaultOut = AudioDeviceID(kAudioObjectUnknown)
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &outAddr, 0, nil, &size, &defaultOut)
+
+        let outIsBT = Self.isBluetoothDevice(defaultOut)
+        let inIsBT = Self.isBluetoothDevice(defaultIn)
+        if outIsBT && inIsBT, let builtInMic = Self.findBuiltInMicrophoneDeviceID() {
+            return builtInMic
+        }
+        return defaultIn
+    }
+
+    private static func isBluetoothDevice(_ devID: AudioDeviceID) -> Bool {
+        guard devID != kAudioObjectUnknown else { return false }
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(devID, &addr, 0, nil, &size, &transport) == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    private static func findBuiltInMicrophoneDeviceID() -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else { return nil }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &devices) == noErr else {
+            return nil
+        }
+
+        for dev in devices where dev != kAudioObjectUnknown {
+            var transport: UInt32 = 0
+            var trSize = UInt32(MemoryLayout<UInt32>.size)
+            var trAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyTransportType,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectGetPropertyData(dev, &trAddr, 0, nil, &trSize, &transport) == noErr,
+                  transport == kAudioDeviceTransportTypeBuiltIn else { continue }
+
+            var streamAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cfgSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(dev, &streamAddr, 0, nil, &cfgSize) == noErr,
+                  cfgSize >= UInt32(MemoryLayout<AudioBufferList>.size) else { continue }
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(cfgSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { raw.deallocate() }
+            let abl = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+            if AudioObjectGetPropertyData(dev, &streamAddr, 0, nil, &cfgSize, abl) == noErr {
+                let list = UnsafeMutableAudioBufferListPointer(abl)
+                let inCh = list.reduce(0) { $0 + Int($1.mNumberChannels) }
+                if inCh > 0 { return dev }
+            }
+        }
+        return nil
     }
 
     private func teardownCoreAudioLiveMic() {
@@ -1854,7 +1076,7 @@ final class AudioAnalyzer: @unchecked Sendable {
         defaultInputListenerBlock = nil
     }
 
-    // MARK: - Core Audio Process Tap Setup (Stereo Global, App Focus Mixdown, or Ringtone Tap)
+    // MARK: - Core Audio Process Tap Setup
 
     @available(macOS 14.2, *)
     private func setupCoreAudioProcessTap(targetProcessIDs: [AudioObjectID]?, tapLabel: String) throws {
@@ -1892,9 +1114,9 @@ final class AudioAnalyzer: @unchecked Sendable {
         )
         if AudioObjectGetPropertyData(createdTapID, &formatAddr, 0, nil, &formatSize, &tapFormat) == noErr,
            tapFormat.mSampleRate > 8000 {
-            self.sampleRate = tapFormat.mSampleRate
+            updateEffectiveSampleRate(tapFormat.mSampleRate)
         } else {
-            self.sampleRate = 48_000.0
+            updateEffectiveSampleRate(48_000.0)
         }
 
         let tapEntry: [String: Any] = [
@@ -1942,7 +1164,7 @@ final class AudioAnalyzer: @unchecked Sendable {
         )
         if AudioObjectGetPropertyData(aggID, &asbdAddr, 0, nil, &asbdSize, &inputASBD) == noErr,
            inputASBD.mSampleRate > 8000 {
-            self.sampleRate = inputASBD.mSampleRate
+            updateEffectiveSampleRate(inputASBD.mSampleRate)
         }
 
         var createdIOProc: AudioDeviceIOProcID?
@@ -2047,43 +1269,75 @@ final class AudioAnalyzer: @unchecked Sendable {
         defaultDeviceListenerBlock = nil
     }
 
-    // MARK: - Real-Time Audio Callback (Zero Allocations)
+    // MARK: - Real-Time Audio Callback (Zero Allocations, AA-1 Decimation + AA-2 PCM Decode)
 
     private func handleAudioIOBuffer(_ inputData: UnsafePointer<AudioBufferList>?) {
         guard let inputData else { return }
         let bufferList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
         guard !bufferList.isEmpty else { return }
 
+        let decim = decimationFactor
+        let pcmFmt = inputPCMFormat
         var blockRMS: Float = 0
 
         if bufferList.count == 1 {
             let buf = bufferList[0]
-            guard let rawData = buf.mData, buf.mDataByteSize >= 4 else { return }
+            guard let rawData = buf.mData, buf.mDataByteSize >= 2 else { return }
             let channels = max(1, Int(buf.mNumberChannels))
-            let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
-            let frames = totalFloats / channels
-            let ptr = rawData.assumingMemoryBound(to: Float.self)
-
-            if channels == 1 {
-                blockRMS = ringBuffer.pushMono(samples: ptr, count: frames)
+            if pcmFmt == .float32 {
+                let totalFloats = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+                let frames = totalFloats / channels
+                let ptr = rawData.assumingMemoryBound(to: Float.self)
+                blockRMS = channels == 1
+                    ? ringBuffer.pushMono(samples: ptr, count: frames, decim: decim)
+                    : ringBuffer.pushInterleaved(samples: ptr, frames: frames, channels: channels, decim: decim)
             } else {
-                blockRMS = ringBuffer.pushInterleaved(samples: ptr, frames: frames, channels: channels)
+                let decoded = Self.decodePCMToFloat(rawData: rawData, byteSize: Int(buf.mDataByteSize), format: pcmFmt, dest: &pcmDecodeScratch)
+                let frames = decoded / channels
+                pcmDecodeScratch.withUnsafeBufferPointer { ptr in
+                    if let base = ptr.baseAddress, frames > 0 {
+                        blockRMS = channels == 1
+                            ? ringBuffer.pushMono(samples: base, count: frames, decim: decim)
+                            : ringBuffer.pushInterleaved(samples: base, frames: frames, channels: channels, decim: decim)
+                    }
+                }
             }
         } else if bufferList.count >= 2 {
             let buf0 = bufferList[0]
             let buf1 = bufferList[1]
-            if let raw0 = buf0.mData, let raw1 = buf1.mData, buf0.mDataByteSize >= 4, buf1.mDataByteSize >= 4 {
-                let frames = min(Int(buf0.mDataByteSize), Int(buf1.mDataByteSize)) / MemoryLayout<Float>.size
-                let ptrL = raw0.assumingMemoryBound(to: Float.self)
-                let ptrR = raw1.assumingMemoryBound(to: Float.self)
-                blockRMS = ringBuffer.pushNonInterleavedStereo(left: ptrL, right: ptrR, frames: frames)
-            } else if let raw0 = buf0.mData, buf0.mDataByteSize >= 4 {
-                let frames = Int(buf0.mDataByteSize) / MemoryLayout<Float>.size
-                blockRMS = ringBuffer.pushMono(samples: raw0.assumingMemoryBound(to: Float.self), count: frames)
+            if let raw0 = buf0.mData, let raw1 = buf1.mData, buf0.mDataByteSize >= 2, buf1.mDataByteSize >= 2 {
+                if pcmFmt == .float32 {
+                    let frames = min(Int(buf0.mDataByteSize), Int(buf1.mDataByteSize)) / MemoryLayout<Float>.size
+                    blockRMS = ringBuffer.pushNonInterleavedStereo(
+                        left: raw0.assumingMemoryBound(to: Float.self),
+                        right: raw1.assumingMemoryBound(to: Float.self),
+                        frames: frames,
+                        decim: decim
+                    )
+                } else {
+                    let nL = Self.decodePCMToFloat(rawData: raw0, byteSize: Int(buf0.mDataByteSize), format: pcmFmt, dest: &pcmDecodeScratch)
+                    let nR = Self.decodePCMToFloat(rawData: raw1, byteSize: Int(buf1.mDataByteSize), format: pcmFmt, dest: &pcmDecodeScratchR)
+                    let frames = min(nL, nR)
+                    pcmDecodeScratch.withUnsafeBufferPointer { ptrL in
+                        pcmDecodeScratchR.withUnsafeBufferPointer { ptrR in
+                            if let bL = ptrL.baseAddress, let bR = ptrR.baseAddress, frames > 0 {
+                                blockRMS = ringBuffer.pushNonInterleavedStereo(left: bL, right: bR, frames: frames, decim: decim)
+                            }
+                        }
+                    }
+                }
+            } else if let raw0 = buf0.mData, buf0.mDataByteSize >= 2 {
+                let n = Self.decodePCMToFloat(rawData: raw0, byteSize: Int(buf0.mDataByteSize), format: pcmFmt, dest: &pcmDecodeScratch)
+                pcmDecodeScratch.withUnsafeBufferPointer { ptr in
+                    if let base = ptr.baseAddress, n > 0 {
+                        blockRMS = ringBuffer.pushMono(samples: base, count: n, decim: decim)
+                    }
+                }
             }
         }
 
         let now = CACurrentMediaTime()
+        let selfEchoActive = vibeLink?.isTapticSelfEchoWindow(at: now) ?? false // #107
         var shouldWake = false
 
         os_unfair_lock_lock(&stateLock)
@@ -2092,7 +1346,6 @@ final class AudioAnalyzer: @unchecked Sendable {
 
         if isMic {
             if now < micCalibrationEndTime {
-                // 0.50 s automatic room noise-floor calibration (ignores fan / AC drone)
                 micCalibrationSumRMS += blockRMS
                 micCalibrationCount += 1
                 let avgFloor = micCalibrationSumRMS / Float(max(1, micCalibrationCount))
@@ -2100,23 +1353,34 @@ final class AudioAnalyzer: @unchecked Sendable {
                 micSmoothRMS = micNoiseFloorRMS
                 lastNonSilentTime = now
             } else {
+                // #106 Continuous adaptive minimum-statistics room noise-floor tracker
+                if !selfEchoActive && blockRMS > 0 {
+                    micMinFloorWindow = min(micMinFloorWindow, blockRMS)
+                }
+                micMinFloorTimer += 0.010
+                if micMinFloorTimer >= 1.5 {
+                    let targetFloor = max(silenceThresholdRMS, min(0.08, micMinFloorWindow))
+                    micNoiseFloorRMS += (targetFloor - micNoiseFloorRMS) * (targetFloor < micNoiseFloorRMS ? 0.35 : 0.14)
+                    micMinFloorWindow = max(blockRMS, silenceThresholdRMS)
+                    micMinFloorTimer = 0
+                }
+
                 let effectiveSilence = max(silenceThresholdRMS, micNoiseFloorRMS * 1.45)
                 let effectiveWake = max(wakeThresholdRMS, micNoiseFloorRMS * 1.70)
 
-                // Fast RMS transient detector for sharp Claps / Snaps / Desk Taps
+                // Fast RMS transient detector for Claps / Snaps / Desk Taps (#107 self-echo blanked)
                 let clapBaseline = max(micNoiseFloorRMS * 3.8, micSmoothRMS * 2.45)
-                if blockRMS > max(0.022, clapBaseline) && (now - lastClapOnsetTime) > 0.14 {
+                if !selfEchoActive && blockRMS > max(0.022, clapBaseline) && (now - lastClapOnsetTime) > 0.14 {
                     let ratio = blockRMS / max(0.008, clapBaseline)
                     let strength = min(1.0, max(0.35, (ratio - 0.85) * 0.65))
                     pendingMicClapStrength = max(pendingMicClapStrength, strength)
                 }
 
-                // Slow tracking smooth RMS (follows steady room ambience without swallowing claps)
                 let smoothAlpha: Float = blockRMS > micSmoothRMS ? 0.12 : 0.04
                 micSmoothRMS += (blockRMS - micSmoothRMS) * smoothAlpha
 
                 if isSleeping {
-                    if blockRMS >= effectiveWake {
+                    if !selfEchoActive && blockRMS >= effectiveWake {
                         lastNonSilentTime = now
                         isSleeping = false
                         shouldWake = true
@@ -2126,14 +1390,17 @@ final class AudioAnalyzer: @unchecked Sendable {
                 }
             }
         } else {
+            // #2 Fade-Out Outro Hysteresis: separate wake vs lower release threshold
             if isSleeping {
                 if blockRMS >= wakeThresholdRMS {
                     lastNonSilentTime = now
                     isSleeping = false
+                    outroBelowReleaseTime = 0
                     shouldWake = true
                 }
-            } else if blockRMS >= silenceThresholdRMS {
+            } else if blockRMS >= releaseThresholdRMS {
                 lastNonSilentTime = now
+                outroBelowReleaseTime = 0
             }
         }
         os_unfair_lock_unlock(&stateLock)
@@ -2151,10 +1418,11 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
     }
 
-    // MARK: - DSP Analysis Loop (100 Hz / 10 ms Hop When Active, 0 Hz When Auto-Sleeping)
+    // MARK: - DSP Analysis Loop (100 Hz When Active, 0 Hz When Auto-Sleeping)
 
     private func startTickTimer() {
         stopTickTimer()
+        lastTickTimestamp = CACurrentMediaTime()
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: dspQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in
@@ -2169,8 +1437,11 @@ final class AudioAnalyzer: @unchecked Sendable {
         tickTimer = nil
     }
 
-    private func resetDSPState() {
+    func resetDSPState() {
+        lastTickTimestamp = -1
+        fastAGCUntilTime = -1
         agcPeak = 0.04
+        quietPostDropElapsed = 0.0
         vocalAgcPeak = 0.018
         cinemaAgcPeak = 0.055
         ringtoneAgcPeak = 0.025
@@ -2179,8 +1450,10 @@ final class AudioAnalyzer: @unchecked Sendable {
         rhythmAvg = 0.001
         vocalAvg = 0.001
         cinemaImpactAvg = 0.002
+        cinemaBroadbandPrev = 0
         ringtoneAvg = 0.001
         prevKickVal = 0
+        prevFastKickVal = 0
         prevRhythmVal = 0
         prevVocalVal = 0
         prevConsonantVal = 0
@@ -2193,7 +1466,15 @@ final class AudioAnalyzer: @unchecked Sendable {
         lastCinemaImpactTime = 0
         lastRingtoneOnsetTime = 0
         smoothDialogGate = 0.0
+        plosiveHoldTime = 0.0
         smoothCentroidHz = 78.0
+        smooth808Hz = 78.0
+        prev808RawHz = 78.0
+        logDrumGlideHzOut = 0
+        prevBrickwallCentroid = 900.0
+        ambientLFOPhase = 0
+        hasPrevLowPhase = false
+        prevPeak808Bin = -1
         trackedF0 = 165.0
         trackedF1 = 500.0
         trackedF2 = 1550.0
@@ -2206,18 +1487,27 @@ final class AudioAnalyzer: @unchecked Sendable {
         smoothRingtoneCentroid = 0.5
         midAgcPeak = 0.025
         shortDropEnergy = 0.0
-        longDropBaseline = 0.25
+        longDropBaseline = 0.12 // AA-4 faster initial Drop-Bloom warmup
         dropBloomValue = 0.0
         dropWarmupFrames = 0
         lastDropBloomTime = 0
         prevMicBroadband = 0
         lastClapOnsetTime = 0
+        beatGrid.reset()
+        dropDynamics.reset()
+        studioDSP.reset()
+        vibratoTracker.reset()
+        avgDSPComputeMs = 0
+        os_unfair_lock_lock(&stateLock)
+        latestAudioTelemetry = AudioAnalyzerTelemetry(sampleRateHz: rawSampleRate, isSilent: true)
+        os_unfair_lock_unlock(&stateLock)
+        intelligence.reset()
         for i in 0..<visualBars.count { visualBars[i] = 0 }
     }
 
-    // MARK: - Zero-Allocation vDSP FFT Helpers
+    // MARK: - Zero-Allocation vDSP FFT & Power-Spectrum Helpers (Section 3.0.B #2)
 
-    private func computeMagnitudes2048(source: [Float], into dest: inout [Float]) {
+    private func computeSpectrum2048(source: [Float], powerDest: inout [Float], magDest: inout [Float], needMag: Bool) {
         guard let fftSetup2048 else { return }
         let halfN = fftSize / 2
         vDSP_vmul(source, 1, hann2048, 1, &windowed2048, 1, vDSP_Length(fftSize))
@@ -2229,21 +1519,43 @@ final class AudioAnalyzer: @unchecked Sendable {
                     vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(halfN))
                 }
                 vDSP_fft_zrip(fftSetup2048, &split, 1, log2N, FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &dest, 1, vDSP_Length(halfN))
+                vDSP_zvmags(&split, 1, &powerDest, 1, vDSP_Length(halfN))
             }
         }
         var invScale = Float(1.0 / Double(fftSize * fftSize))
-        vDSP_vsmul(dest, 1, &invScale, &dest, 1, vDSP_Length(halfN))
-        var count32 = Int32(halfN)
-        vvsqrtf(&dest, dest, &count32)
+        vDSP_vsmul(powerDest, 1, &invScale, &powerDest, 1, vDSP_Length(halfN))
+        if needMag {
+            var count32 = Int32(halfN)
+            vvsqrtf(&magDest, powerDest, &count32)
+        }
     }
 
-    /// Crisp 1024-sample (21.3 ms) Hann-windowed FFT on the most recent half of `source`
-    /// for razor-sharp phoneme boundaries and diphthong transitions (zero allocations).
+    /// #100 Ultra-fast 512-sample (10.7 ms at 48 kHz) latest-tail FFT for crisp kick/snare/clap transients.
+    private func computeFastPower512(source2048: [Float], powerDest: inout [Float]) {
+        guard let fftSetup512 else { return }
+        let halfN = fastFFTSize / 2
+        let offset = fftSize - fastFFTSize
+        source2048.withUnsafeBufferPointer { srcBuf in
+            vDSP_vmul(srcBuf.baseAddress!.advanced(by: offset), 1, hann512, 1, &windowed512, 1, vDSP_Length(fastFFTSize))
+        }
+        fastReal512.withUnsafeMutableBufferPointer { rb in
+            fastImag512.withUnsafeMutableBufferPointer { ib in
+                var split = DSPSplitComplex(realp: rb.baseAddress!, imagp: ib.baseAddress!)
+                windowed512.withUnsafeBytes { raw in
+                    vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(halfN))
+                }
+                vDSP_fft_zrip(fftSetup512, &split, 1, log2FastN, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &powerDest, 1, vDSP_Length(halfN))
+            }
+        }
+        var invScale = Float(1.0 / Double(fastFFTSize * fastFFTSize))
+        vDSP_vsmul(powerDest, 1, &invScale, &powerDest, 1, vDSP_Length(halfN))
+    }
+
     private func computeLatestMagnitudes1024(source2048: [Float], into dest: inout [Float]) {
         guard let fftSetup1024 else { return }
         let halfN = vocalFFTSize / 2
-        let offset = fftSize - vocalFFTSize // Latest 21.3 ms of audio!
+        let offset = fftSize - vocalFFTSize
 
         source2048.withUnsafeBufferPointer { srcBuf in
             vDSP_vmul(srcBuf.baseAddress!.advanced(by: offset), 1, hann1024, 1, &windowed1024, 1, vDSP_Length(vocalFFTSize))
@@ -2265,8 +1577,31 @@ final class AudioAnalyzer: @unchecked Sendable {
         vvsqrtf(&dest, dest, &count32)
     }
 
-    /// 512-pt Wiener-Khinchin inverse FFT (effective fs = 12 kHz, 42.67 ms window)
-    /// Gives aliasing-free Boersma pitch autocorrelation down to 85 Hz (lag 141 << 512).
+    /// SIMD single-call vDSP_sve band RMS directly over power array `|X[k]|^2` (Section 3.0.B #2).
+    @inline(__always)
+    private func powerBandRMS(_ power: [Float], _ range: Range<Int>) -> Float {
+        let count = range.count
+        guard count > 0, range.lowerBound >= 0, range.upperBound <= power.count else { return 0 }
+        var sum: Float = 0
+        power.withUnsafeBufferPointer { ptr in
+            vDSP_sve(ptr.baseAddress!.advanced(by: range.lowerBound), 1, &sum, vDSP_Length(count))
+        }
+        let v = sqrtf(max(0, sum) / Float(count))
+        return v.isFinite ? v : 0
+    }
+
+    @inline(__always)
+    private func powerBandTotal(_ power: [Float], _ range: Range<Int>) -> Float {
+        let count = range.count
+        guard count > 0, range.lowerBound >= 0, range.upperBound <= power.count else { return 0 }
+        var sum: Float = 0
+        power.withUnsafeBufferPointer { ptr in
+            vDSP_sve(ptr.baseAddress!.advanced(by: range.lowerBound), 1, &sum, vDSP_Length(count))
+        }
+        let v = sqrtf(max(0, sum))
+        return v.isFinite ? v : 0
+    }
+
     private func inversePower512ToACF(into dest: inout [Float]) {
         guard let fftSetup512 else { return }
         let half = evalFFTSize / 2
@@ -2283,7 +1618,6 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
     }
 
-    /// 256-pt Wiener-Khinchin inverse FFT (effective fs = 12 kHz) converting real even power `acfReal256[0..<128]` into `dest[0..<256]`.
     private func inversePower256ToACF(into dest: inout [Float]) {
         guard let fftSetup256 else { return }
         let half = acfFFTSize / 2
@@ -2300,7 +1634,6 @@ final class AudioAnalyzer: @unchecked Sendable {
         }
     }
 
-    /// Closed-form normalized autocorrelation of a Hann window at fractional lag `u = lag / N` (Praat Boersma 1993).
     private static func hannWindowACF(_ u: Double) -> Double {
         let clamped = max(0.0, min(0.99, u))
         let oneMinus = 1.0 - clamped
@@ -2308,7 +1641,6 @@ final class AudioAnalyzer: @unchecked Sendable {
         return oneMinus * (2.0 / 3.0 + (1.0 / 3.0) * cos(twoPiU)) + sin(twoPiU) / (2.0 * .pi)
     }
 
-    /// Fallback box peak picker with parabolic sub-bin interpolation.
     private func pickFormantPeak(
         in range: Range<Int>,
         binHz: Double,
@@ -2354,9 +1686,6 @@ final class AudioAnalyzer: @unchecked Sendable {
         return ((Double(bestBin) + offset) * binHz, bestAmp, bestSharpness)
     }
 
-    /// Zero-allocation ordered vocal-tract formant extractor (`F1 < F2 < F3`):
-    /// Finds genuine local spectral resonances in `fusedFormantEnvelope` and assigns them in
-    /// ascending linguistic order, preventing `f0` lock-on or `F3` stealing `F2` on back vowels (`/u/`, `/o/`).
     private func extractOrderedFormants(
         binHz: Double,
         pitchHz: Double
@@ -2370,7 +1699,6 @@ final class AudioAnalyzer: @unchecked Sendable {
             if fusedFormantEnvelope[b] > maxEnv { maxEnv = fusedFormantEnvelope[b] }
         }
 
-        // Collect up to 16 local maxima in ascending frequency order (zero heap allocations)
         var peakCount = 0
         for b in minBin..<maxBin {
             let v = fusedFormantEnvelope[b]
@@ -2398,8 +1726,6 @@ final class AudioAnalyzer: @unchecked Sendable {
             }
         }
 
-        // 1. Assign F1 (`f1Floor`–950 Hz): if two clear peaks sit in [f1Floor, 950] separated by >= 220 Hz,
-        //    prefer the lower peak as F1 (classic /u/ "oo" & /o/ "oh" separation) while rejecting f0!
         var f1Idx = -1
         var f1BestScore: Float = -1
         for i in 0..<peakCount {
@@ -2431,11 +1757,9 @@ final class AudioAnalyzer: @unchecked Sendable {
             f1Amp = peakAmps[f1Idx]
         } else {
             let fb = pickFormantPeak(in: Int(floor(f1Floor / binHz))..<Int(ceil(950.0 / binHz)), binHz: binHz, previousHz: trackedF1)
-            f1Hz = fb.hz
-            f1Amp = fb.amp
+            f1Hz = fb.hz; f1Amp = fb.amp
         }
 
-        // 2. Assign F2 (max(F1 + 210, 620)..2,750 Hz), keeping F3 (> 2,300 Hz) from stealing F2 on back vowels!
         let f2Lo = max(f1Hz + 210.0, 620.0)
         var f2Idx = -1
         var f2BestScore: Float = -1
@@ -2444,7 +1768,6 @@ final class AudioAnalyzer: @unchecked Sendable {
             guard f >= f2Lo && f <= 2750.0 else { continue }
             let octDist = abs(log2(f / max(620.0, trackedF2)))
             let continuity = Float(1.0 / (1.0 + octDist * 0.24))
-            // Mild preference for canonical vocal F2 core (< 2,350 Hz) when competing with F3
             let f2ZoneBias: Float = f <= 2350.0 ? 1.12 : 0.88
             let score = peakAmps[i] * continuity * f2ZoneBias * min(1.75, peakSharps[i] * 0.80)
             if score > f2BestScore {
@@ -2452,7 +1775,6 @@ final class AudioAnalyzer: @unchecked Sendable {
                 f2Idx = i
             }
         }
-        // If winning F2 landed in upper F3 territory (> 2,350 Hz), check if a clear genuine F2 sits below it!
         if f2Idx > 0 && peakFreqs[f2Idx] > 2350.0 {
             var altIdx = -1
             var altAmp: Float = 0
@@ -2476,11 +1798,9 @@ final class AudioAnalyzer: @unchecked Sendable {
             f2Amp = peakAmps[f2Idx]
         } else {
             let fb = pickFormantPeak(in: Int(floor(f2Lo / binHz))..<Int(ceil(2750.0 / binHz)), binHz: binHz, previousHz: trackedF2)
-            f2Hz = fb.hz
-            f2Amp = fb.amp
+            f2Hz = fb.hz; f2Amp = fb.amp
         }
 
-        // 3. Assign F3 (max(F2 + 320, 1,750)..3,950 Hz)
         let f3Lo = max(f2Hz + 320.0, 1750.0)
         var f3Idx = -1
         var f3BestScore: Float = -1
@@ -2500,20 +1820,17 @@ final class AudioAnalyzer: @unchecked Sendable {
         let f3Amp: Float
         let f3Sharp: Bool
         if f3Idx >= 0 {
-            f3Hz = peakFreqs[f3Idx]
-            f3Amp = peakAmps[f3Idx]
-            f3Sharp = peakSharps[f3Idx] > 1.18
+            f3Hz = peakFreqs[f3Idx]; f3Amp = peakAmps[f3Idx]; f3Sharp = peakSharps[f3Idx] > 1.18
         } else {
             let fb = pickFormantPeak(in: Int(floor(f3Lo / binHz))..<Int(ceil(3950.0 / binHz)), binHz: binHz, previousHz: trackedF3)
-            f3Hz = fb.hz
-            f3Amp = fb.amp
-            f3Sharp = fb.sharpness > 1.24
+            f3Hz = fb.hz; f3Amp = fb.amp; f3Sharp = fb.sharpness > 1.24
         }
 
         return (f1Hz, f1Amp, f2Hz, f2Amp, f3Hz, f3Amp, f3Sharp)
     }
 
-    /// Direct offline/hardware verification entry point running the exact production DSP path.
+    // MARK: - Deterministic Offline / Verification Entry Point (AA-1 Multi-SR Parity)
+
     func analyzeOfflineFrame(
         mid2048: [Float],
         side2048: [Float],
@@ -2522,54 +1839,144 @@ final class AudioAnalyzer: @unchecked Sendable {
         vocalMode: Bool,
         cinemaMode: Bool = false,
         liveMic: Bool = false,
-        pendingClap: Float = 0
+        pendingClap: Float = 0,
+        sideFFT: Bool? = nil,
+        liveMicFilter: LiveMicFilterMode = .musicAndClaps
     ) -> TactileFrame {
+        let safeSR = (sr.isFinite && sr >= 8_000 && sr <= 384_000) ? sr : 48_000.0
+        let decim = Self.decimationFactor(for: safeSR)
         guard mid2048.count >= fftSize, side2048.count >= fftSize else {
-            return TactileFrame(isLiveMic: liveMic, isSilent: true)
+            return TactileFrame(isLiveMic: liveMic, sampleRateHz: safeSR, isSilent: true)
         }
-        self.sampleRate = sr
+
+        let effectiveSR: Double
+        if decim > 1 && mid2048.count >= fftSize * decim && side2048.count >= fftSize * decim {
+            // AA-1: Zero-alloc box decimation 2:1 (96 kHz -> 48 kHz) or 4:1 (192 kHz -> 48 kHz)
+            let invD = 1.0 / Float(decim)
+            let startIdx = mid2048.count - fftSize * decim
+            for i in 0..<fftSize {
+                var mAcc: Float = 0
+                var sAcc: Float = 0
+                let base = startIdx + i * decim
+                for k in 0..<decim {
+                    let rm = mid2048[base + k]
+                    let rs = side2048[base + k]
+                    mAcc += rm.isFinite ? max(-4.0, min(4.0, rm)) : 0
+                    sAcc += rs.isFinite ? max(-4.0, min(4.0, rs)) : 0
+                }
+                timeBuffer[i] = mAcc * invD
+                sideTimeBuffer[i] = sAcc * invD
+            }
+            effectiveSR = safeSR / Double(decim)
+        } else {
+            let startIdx = mid2048.count - fftSize
+            for i in 0..<fftSize {
+                let rm = mid2048[startIdx + i]
+                let rs = side2048[startIdx + i]
+                timeBuffer[i] = rm.isFinite ? max(-4.0, min(4.0, rm)) : 0
+                sideTimeBuffer[i] = rs.isFinite ? max(-4.0, min(4.0, rs)) : 0
+            }
+            effectiveSR = safeSR
+        }
+        self.rawSampleRate = safeSR
+        self.sampleRate = effectiveSR
+
         var rmsSq: Float = 0
         let latestStart = fftSize - 512
-        for i in 0..<fftSize {
-            let rawM = mid2048[i]
-            let rawS = side2048[i]
-            let m: Float = rawM.isFinite ? max(-4.0, min(4.0, rawM)) : 0
-            let s: Float = rawS.isFinite ? max(-4.0, min(4.0, rawS)) : 0
-            timeBuffer[i] = m
-            sideTimeBuffer[i] = s
-            if i >= latestStart { rmsSq += m * m }
+        for i in latestStart..<fftSize {
+            let m = timeBuffer[i]
+            rmsSq += m * m
         }
         let rms = sqrtf(rmsSq / 512.0)
+        let dt: Float = lastTickTimestamp >= 0 ? vibeSafeDt(now - lastTickTimestamp) : 0.010
+        lastTickTimestamp = now
+
         if !rms.isFinite || rms < silenceThresholdRMS * 0.65 {
             wasVoicedPrev = false
-            return TactileFrame(isLiveMic: liveMic, isSilent: true)
+            var silent = TactileFrame(isLiveMic: liveMic, measuredDt: dt, sampleRateHz: safeSR, isSilent: true)
+            silent.scene = intelligence.update(VibeIntelligenceInput(dt: dt, isSilent: true))
+            publishTelemetrySnapshot(frame: silent, dspComputeMs: 0, captureIntervalMs: Double(dt) * 1000.0)
+            return silent
         }
         let visMode: DSPVisualMode = cinemaMode ? .cinema : (vocalMode ? .lyrics : .bass)
-        return computeTactileFrame(
+        let runSide = sideFFT ?? (vocalMode || cinemaMode || true)
+        let t0 = CACurrentMediaTime()
+        let frame = computeTactileFrame(
             now: now,
+            dt: dt,
             runVocalDSP: vocalMode,
             runCinemaDSP: cinemaMode,
+            runSideFFT: runSide,
             runRingtoneDSP: false,
             isLiveMic: liveMic,
+            liveMicFilter: liveMicFilter,
             pendingClap: pendingClap,
             currentVisual: visMode,
             computeSpectrum: false
         )
+        let dspMs = max(0, (CACurrentMediaTime() - t0) * 1000.0)
+        publishTelemetrySnapshot(frame: frame, dspComputeMs: dspMs, captureIntervalMs: Double(dt) * 1000.0)
+        return frame
+    }
+
+    func telemetryDiagnostics() -> AudioAnalyzerTelemetry {
+        os_unfair_lock_lock(&stateLock)
+        defer { os_unfair_lock_unlock(&stateLock) }
+        return latestAudioTelemetry
+    }
+
+    private func publishTelemetrySnapshot(frame: TactileFrame, dspComputeMs: Double, captureIntervalMs: Double) {
+        let safeDspMs = max(0, dspComputeMs.isFinite ? dspComputeMs : 0)
+        if frame.isSilent {
+            avgDSPComputeMs *= 0.7
+            if avgDSPComputeMs < 0.001 { avgDSPComputeMs = 0 }
+        } else {
+            avgDSPComputeMs = avgDSPComputeMs <= 0 ? safeDspMs : (avgDSPComputeMs * 0.84 + safeDspMs * 0.16)
+        }
+        let snap = AudioAnalyzerTelemetry(
+            avgDSPComputeMs: avgDSPComputeMs,
+            lastDSPComputeMs: safeDspMs,
+            captureIntervalMs: max(0, captureIntervalMs.isFinite ? captureIntervalMs : 0),
+            sampleRateHz: frame.sampleRateHz,
+            tinyMLClass: intelligence.dominantClass,
+            tinyMLConfidence: intelligence.lastConfidence,
+            tinyMLComputeUs: intelligence.lastInferenceUs,
+            tinyMLInferenceCount: intelligence.inferenceCount,
+            subBass: frame.subBass,
+            kickEnergy: frame.kickEnergy,
+            rhythmEnergy: frame.rhythmEnergy,
+            vocalEnergy: frame.vocalEnergy,
+            vocalTonality: frame.vocalTonality,
+            cinemaLFE: frame.cinemaLFE,
+            bassCentroidHz: frame.bassCentroidHz,
+            melodic808Hz: frame.melodic808Hz,
+            beatBPM: frame.beatBPM,
+            beatConfidence: frame.beatConfidence,
+            scene: frame.scene,
+            isSilent: frame.isSilent
+        )
+        os_unfair_lock_lock(&stateLock)
+        latestAudioTelemetry = snap
+        os_unfair_lock_unlock(&stateLock)
     }
 
     private func analyzeTick() {
         let now = CACurrentMediaTime()
+        let dt: Float = lastTickTimestamp >= 0 ? vibeSafeDt(now - lastTickTimestamp) : 0.010
+        lastTickTimestamp = now
 
         os_unfair_lock_lock(&stateLock)
         let running = isRunning
         let isMic = liveMicMode
         let calibrating = isMic && (now < micCalibrationEndTime)
-        let floorRMS = isMic ? max(silenceThresholdRMS, micNoiseFloorRMS * 1.45) : silenceThresholdRMS
+        let floorRMS = isMic ? max(silenceThresholdRMS, micNoiseFloorRMS * 1.45) : releaseThresholdRMS
         let silentDuration = now - lastNonSilentTime
         let currentRMS = latestInputRMS
         let runVocalDSP = vocalModeEnabled
         let runCinemaDSP = cinemaModeEnabled
+        let runSideFFT = sideFFTEnabled || runVocalDSP || runCinemaDSP
         let runRingtoneDSP = ringtoneModeEnabled
+        let micFilter = liveMicFilterMode
         let currentVisual = visualMode
         let wantSpectrum = spectrumEnabled
         let latchedClap = pendingMicClapStrength
@@ -2582,58 +1989,98 @@ final class AudioAnalyzer: @unchecked Sendable {
             stopTickTimer()
             for i in 0..<visualBars.count { visualBars[i] = 0 }
             wasVoicedPrev = false
-            onTactileFrame?(TactileFrame(isLiveMic: isMic, spectrum: Self.zeroSpectrum, isSilent: true))
+            beatGrid.reset()
+            dropDynamics.reset()
+            let sleepingFrame = TactileFrame(isLiveMic: isMic, measuredDt: dt, sampleRateHz: rawSampleRate, spectrum: TactileFrame.emptySpectrum, isSilent: true)
+            publishTelemetrySnapshot(frame: sleepingFrame, dspComputeMs: 0, captureIntervalMs: 0)
+            onTactileFrame?(sleepingFrame)
             emitState(.sleeping)
             return
         }
+
+        // #2 Fade-Out Outro Hysteresis (~180 ms release hold prevents -55 dBFS outro flutter)
+        if !isMic && currentRMS < floorRMS {
+            outroBelowReleaseTime += dt
+        } else {
+            outroBelowReleaseTime = 0
+        }
+        let outroQuiet = !isMic ? (outroBelowReleaseTime >= 0.180 && silentDuration > 0.25) : (currentRMS < floorRMS * 0.65 && silentDuration > 0.35)
         os_unfair_lock_unlock(&stateLock)
         guard running else { return }
 
         if calibrating {
-            onTactileFrame?(TactileFrame(isLiveMic: true, isCalibratingMic: true, spectrum: Self.zeroSpectrum, isSilent: true))
+            onTactileFrame?(TactileFrame(isLiveMic: true, isCalibratingMic: true, measuredDt: dt, sampleRateHz: rawSampleRate, spectrum: TactileFrame.emptySpectrum, isSilent: true))
             return
         }
 
-        if currentRMS < floorRMS * 0.65 && silentDuration > 0.35 && latchedClap <= 0.05 {
+        if outroQuiet && latchedClap <= 0.05 {
             wasVoicedPrev = false
-            var quiet = TactileFrame(isLiveMic: isMic, spectrum: Self.zeroSpectrum, isSilent: true)
+            var quiet = TactileFrame(isLiveMic: isMic, measuredDt: dt, sampleRateHz: rawSampleRate, spectrum: TactileFrame.emptySpectrum, isSilent: true)
+            quiet.scene = intelligence.update(VibeIntelligenceInput(dt: dt, isSilent: true))
             if wantSpectrum {
-                for i in 0..<visualBars.count { visualBars[i] *= 0.78 }
+                let dec = vibeDecay(dt, tau: 0.040)
+                for i in 0..<visualBars.count { visualBars[i] *= dec }
                 quiet.spectrum = visualBars
             }
+            publishTelemetrySnapshot(frame: quiet, dspComputeMs: 0, captureIntervalMs: Double(dt) * 1000.0)
             onTactileFrame?(quiet)
             return
         }
 
-        // 1. Copy latest 2048 Mid samples (plus Side samples when Vocal or Cinema Mid/Side analysis is active)
-        ringBuffer.copyLatest(count: fftSize, midDest: &timeBuffer, sideDest: &sideTimeBuffer, includeSide: runVocalDSP || runCinemaDSP)
+        // Copy latest 2048 Mid samples (plus Side ONLY when Side-FFT is enabled — Section 3.0.B #2)
+        let dspStart = CACurrentMediaTime()
+        ringBuffer.copyLatest(count: fftSize, midDest: &timeBuffer, sideDest: &sideTimeBuffer, includeSide: runSideFFT)
         let frame = computeTactileFrame(
             now: now,
+            dt: dt,
             runVocalDSP: runVocalDSP,
             runCinemaDSP: runCinemaDSP,
+            runSideFFT: runSideFFT,
             runRingtoneDSP: runRingtoneDSP,
             isLiveMic: isMic,
+            liveMicFilter: micFilter,
             pendingClap: latchedClap,
             currentVisual: currentVisual,
             computeSpectrum: wantSpectrum
         )
+        let dspMs = max(0, (CACurrentMediaTime() - dspStart) * 1000.0)
+        publishTelemetrySnapshot(frame: frame, dspComputeMs: dspMs, captureIntervalMs: Double(dt) * 1000.0)
         onTactileFrame?(frame)
     }
 
+    // MARK: - Single-Pass V5 Tactile & Optical DSP Kernel
+
     private func computeTactileFrame(
         now: CFTimeInterval,
+        dt: Float,
         runVocalDSP: Bool,
         runCinemaDSP: Bool,
+        runSideFFT: Bool,
         runRingtoneDSP: Bool,
         isLiveMic: Bool,
+        liveMicFilter: LiveMicFilterMode,
         pendingClap: Float,
         currentVisual: DSPVisualMode,
         computeSpectrum: Bool
     ) -> TactileFrame {
-        computeMagnitudes2048(source: timeBuffer, into: &magnitudes)
+        // 1. Primary 2048-pt Mid FFT (+ magnitudes only if Vocal/Cinema/Visualizer needs bin mags)
+        let needMag2048 = runVocalDSP || runCinemaDSP
+        computeSpectrum2048(source: timeBuffer, powerDest: &power2048, magDest: &magnitudes, needMag: needMag2048)
+
+        // Conditional Side-FFT elision (Section 3.0.B #2): skipped in Bass Only, Subtle, Beat Pulse!
+        var sideComputed = false
+        if runSideFFT {
+            computeSpectrum2048(source: sideTimeBuffer, powerDest: &sidePower2048, magDest: &sideMagnitudes, needMag: needMag2048)
+            sideComputed = true
+        }
+
+        // #100 Fast 10.7 ms (512-pt) latest-tail FFT for ultra-low-lag kick/snare/clap transients
+        computeFastPower512(source2048: timeBuffer, powerDest: &fastPower512)
 
         let halfN = fftSize / 2
         let binHz = sampleRate / Double(fftSize) // ~23.4375 Hz at 48 kHz
+        let fastHalfN = fastFFTSize / 2
+        let fastBinHz = sampleRate / Double(fastFFTSize) // ~93.75 Hz at 48 kHz
 
         func binRange(_ loHz: Double, _ hiHz: Double) -> Range<Int> {
             let lo = max(1, Int(floor(loHz / binHz)))
@@ -2641,27 +2088,24 @@ final class AudioAnalyzer: @unchecked Sendable {
             return lo..<hi
         }
 
-        func bandRMS(_ spec: [Float], _ range: Range<Int>) -> Float {
-            var sumSq: Float = 0
-            for b in range {
-                let m = spec[b]
-                sumSq += m * m
-            }
-            return sqrtf(sumSq / Float(max(1, range.count)))
+        func fastBinRange(_ loHz: Double, _ hiHz: Double) -> Range<Int> {
+            let lo = max(1, Int(floor(loHz / fastBinHz)))
+            let hi = min(fastHalfN - 1, max(lo + 1, Int(ceil(hiHz / fastBinHz))))
+            return lo..<hi
         }
 
         // 2. Fast-path Intrinsic Ringtone DSP when an incoming call is ringing
         if runRingtoneDSP {
             let ringRange = binRange(250, 3600)
-            let rawRing = bandRMS(magnitudes, ringRange) * 1.85
+            let rawRing = powerBandRMS(power2048, ringRange) * 1.85
             if rawRing > ringtoneAgcPeak {
-                ringtoneAgcPeak += (rawRing - ringtoneAgcPeak) * 0.16
+                ringtoneAgcPeak += (rawRing - ringtoneAgcPeak) * vibeAlpha(dt, tau: 0.058)
             } else {
-                ringtoneAgcPeak = max(0.015, ringtoneAgcPeak * 0.992)
+                ringtoneAgcPeak = max(0.015, ringtoneAgcPeak * vibeDecay(dt, tau: 1.25))
             }
             let ringNorm = min(1.0, rawRing / max(ringtoneAgcPeak, 0.015))
-            ringtoneAvg = ringtoneAvg * 0.86 + ringNorm * 0.14
-            let ringDelta = max(0, ringNorm - prevRingtoneVal)
+            ringtoneAvg += (ringNorm - ringtoneAvg) * vibeAlpha(dt, tau: 0.066)
+            let ringDelta = max(0, ringNorm - prevRingtoneVal) * (0.010 / dt)
             prevRingtoneVal = ringNorm
 
             var ringOnset: Float = 0
@@ -2674,14 +2118,14 @@ final class AudioAnalyzer: @unchecked Sendable {
 
             var cNum = 0.0, cDen = 0.0
             for b in ringRange {
-                let w = Double(magnitudes[b] * magnitudes[b])
+                let w = Double(power2048[b])
                 cNum += w * (Double(b) * binHz)
                 cDen += w
             }
             if cDen > 1e-10 {
                 let hz = max(250.0, min(3200.0, cNum / cDen))
                 let norm = Float((log2(hz) - log2(250.0)) / (log2(3200.0) - log2(250.0)))
-                smoothRingtoneCentroid += (norm - smoothRingtoneCentroid) * 0.30
+                smoothRingtoneCentroid += (norm - smoothRingtoneCentroid) * vibeAlpha(dt, tau: 0.028)
             }
 
             if computeSpectrum {
@@ -2690,218 +2134,377 @@ final class AudioAnalyzer: @unchecked Sendable {
                     let frac = Float(offset) / Float(halfBars)
                     let lo = 250.0 * pow(13.0, Double(frac))
                     let hi = 250.0 * pow(13.0, Double(min(1.0, frac + 0.14)))
-                    let bar = min(1.0, powf(bandRMS(magnitudes, binRange(lo, hi)) / max(ringtoneAgcPeak, 0.015) * 1.4, 0.85))
+                    let bar = min(1.0, powf(powerBandRMS(power2048, binRange(lo, hi)) / max(ringtoneAgcPeak, 0.015) * 1.4, 0.85))
                     let target = max(bar, offset <= 3 ? ringOnset * (1.0 - frac * 1.2) : 0)
                     let cur = visualBars[halfBars + offset]
-                    let nextVal = cur + (target - cur) * (target > cur ? 0.58 : 0.24)
+                    let nextVal = cur + (target - cur) * vibeAlpha(dt, tau: target > cur ? 0.012 : 0.036)
                     visualBars[halfBars + offset] = nextVal
                     visualBars[halfBars - offset] = nextVal
                 }
             }
 
-            var frame = TactileFrame(spectrum: computeSpectrum ? visualBars : Self.zeroSpectrum, isSilent: false)
+            var frame = TactileFrame(measuredDt: dt, sampleRateHz: rawSampleRate, spectrum: computeSpectrum ? visualBars : TactileFrame.emptySpectrum, isSilent: false)
             frame.ringtoneEnergy = vibeSanitizeFloat(ringNorm, min: 0, max: 1)
             frame.ringtoneCentroidNorm = vibeSanitizeFloat(smoothRingtoneCentroid, min: 0, max: 1, fallback: 0.5)
             frame.ringtoneOnset = vibeSanitizeFloat(ringOnset, min: 0, max: 1)
             return frame
         }
 
-        // 3. Low-end, rhythmic, mid-harmony, Drop-Bloom & Live Mic Clap bands (Single-Pass Mid channel)
+        // 3. Low-end, rhythmic, mid-harmony & fast 10.7 ms transient bands (SIMD vDSP_sve)
         let subRange    = binRange(28, 86)
         let kickRange   = binRange(86, 175)
         let rhythmRange = binRange(175, 420)
         let midRange    = binRange(240, 2200)
 
-        let rawSub    = bandRMS(magnitudes, subRange) * 2.15
-        let rawKick   = bandRMS(magnitudes, kickRange) * 2.00
-        let rawRhythm = bandRMS(magnitudes, rhythmRange) * 1.50
-        let rawMid    = bandRMS(magnitudes, midRange) * 1.75
+        let rawSub    = powerBandRMS(power2048, subRange) * 2.15
+        let rawKick   = powerBandRMS(power2048, kickRange) * 2.00
+        let rawRhythm = powerBandRMS(power2048, rhythmRange) * 1.50
+        let rawMid    = powerBandRMS(power2048, midRange) * 1.75
 
+        // #100 Fast 10.7 ms latest-tail transient bands:
+        // Use >= 280 Hz (>= 3 full cycles in 512 samples) for fast kick beater detection so sustained
+        // 40–75 Hz 808 sub-bass NEVER aliases into bin 1 (93.75 Hz) and causes false machine-gun kick triggers!
+        let fastKickRaw   = powerBandRMS(fastPower512, fastBinRange(280, 950)) * 1.45
+        let fastSubRaw    = powerBandRMS(fastPower512, fastBinRange(35, 110)) * 2.00
+
+        let fastAGC = (now <= fastAGCUntilTime) // #101 track-skip fast AGC re-center
+        let midRelTau: Float = fastAGC ? 0.14 : 2.85
         if rawMid > midAgcPeak {
-            midAgcPeak += (rawMid - midAgcPeak) * 0.10
+            midAgcPeak += (rawMid - midAgcPeak) * vibeAlpha(dt, tau: 0.095)
         } else {
-            midAgcPeak = max(0.014, midAgcPeak * 0.9965)
+            midAgcPeak = max(0.014, midAgcPeak * vibeDecay(dt, tau: midRelTau))
         }
         let midHarmonyNorm = min(1.0, rawMid / max(midAgcPeak, 0.014))
 
+        // Bass centroid + #94 Phase-Vocoder < 1.5 Hz 808 Pitch Precision
         let bassRange = binRange(32, 165)
         var weightedFreq = 0.0
         var weightSum = 0.0
         for b in bassRange {
-            let w = Double(magnitudes[b] * magnitudes[b])
+            let w = Double(power2048[b])
             weightedFreq += w * (Double(b) * binHz)
             weightSum += w
         }
         if weightSum > 1e-10 {
             let instantCentroid = weightedFreq / weightSum
-            smoothCentroidHz += (instantCentroid - smoothCentroidHz) * 0.22
+            smoothCentroidHz += (instantCentroid - smoothCentroidHz) * Double(vibeAlpha(dt, tau: 0.040))
         }
 
+        // #94 Phase-Vocoder + 3-point log-parabolic sub-bass / 808 pitch (32–130 Hz)
+        let lo808 = max(1, Int(floor(30.0 / binHz)))
+        let hi808 = min(min(halfN - 2, 14), max(lo808 + 1, Int(ceil(138.0 / binHz))))
+        var peak808Bin = lo808
+        var peak808Pow: Float = 0
+        for b in lo808...hi808 where power2048[b] > peak808Pow {
+            peak808Pow = power2048[b]
+            peak808Bin = b
+        }
+
+        var raw808Hz = Double(peak808Bin) * binHz
+        if peak808Pow > 1e-9 {
+            // 3-point log-magnitude parabolic peak interpolation (accurate even on Frame 0)
+            let pL = log(Double(max(power2048[max(1, peak808Bin - 1)], 1e-12)))
+            let pC = log(Double(max(power2048[peak808Bin], 1e-12)))
+            let pR = log(Double(max(power2048[min(halfN - 1, peak808Bin + 1)], 1e-12)))
+            let denom = pL - 2.0 * pC + pR
+            if abs(denom) > 1e-8 {
+                let delta = max(-0.5, min(0.5, 0.5 * (pL - pR) / denom))
+                raw808Hz = (Double(peak808Bin) + delta) * binHz
+            }
+            // Phase-vocoder Δφ / Δt refinement when stationary bin spans consecutive hops
+            let curPhase = atan2(Double(imag2048[peak808Bin]), Double(real2048[peak808Bin]))
+            if hasPrevLowPhase && prevPeak808Bin == peak808Bin && peak808Bin < prevLowPhase.count && dt >= 0.002 && dt <= 0.040 {
+                let expected = 2.0 * .pi * (Double(peak808Bin) * binHz) * Double(dt)
+                let rawDelta = curPhase - prevLowPhase[peak808Bin] - expected
+                let wrapped = atan2(sin(rawDelta), cos(rawDelta))
+                let pvHz = Double(peak808Bin) * binHz + wrapped / (2.0 * .pi * Double(dt))
+                if pvHz.isFinite && abs(pvHz - Double(peak808Bin) * binHz) < binHz * 0.72 {
+                    raw808Hz = pvHz
+                }
+            }
+        }
+        // Snapshot low-bin phases for next hop
+        let phaseCount = min(prevLowPhase.count, halfN)
+        for b in 0..<phaseCount {
+            prevLowPhase[b] = atan2(Double(imag2048[b]), Double(real2048[b]))
+        }
+        hasPrevLowPhase = true
+        prevPeak808Bin = peak808Bin
+
+        // #69 Log-drum rapid per-hit downward pitch bend (150 -> 75 Hz)
+        if prev808RawHz > 105.0 && raw808Hz < prev808RawHz - 12.0 && raw808Hz >= 55.0 {
+            logDrumGlideHzOut = max(60.0, min(150.0, raw808Hz))
+        } else {
+            logDrumGlideHzOut *= Double(vibeDecay(dt, tau: 0.09))
+            if logDrumGlideHzOut < 58.0 { logDrumGlideHzOut = 0 }
+        }
+        prev808RawHz = raw808Hz
+
+        // Fold 32–130 Hz cleanly into Force Touch 60–115 Hz resonance + thin-bass restoration
+        let folded808 = raw808Hz < 58.0 ? (raw808Hz * 2.0) : raw808Hz
+        let clamped808 = max(60.0, min(115.0, folded808))
+        smooth808Hz += (clamped808 - smooth808Hz) * Double(vibeAlpha(dt, tau: 0.025))
+
+        let deepSubPow = powerBandRMS(power2048, binRange(30, 62))
+        let upperBassPow = powerBandRMS(power2048, binRange(62, 130))
+        let thinBassRestoration: Float = upperBassPow > 0.004
+            ? min(1.0, max(0.0, (upperBassPow - deepSubPow * 1.45) / max(upperBassPow, 1e-5)))
+            : 0
+
+        // AA-4 & #93 Dual-stage dt-invariant AGC: hold V4's rock-steady 2.75 s release across active grooves
+        // (zero inter-beat pumping!) and only accelerate recovery after >= 0.65 s of genuine post-drop quiet.
         let combinedLow = max(rawSub, max(rawKick, rawRhythm * 0.85))
         if combinedLow > agcPeak {
-            agcPeak += (combinedLow - agcPeak) * 0.10
+            quietPostDropElapsed = 0.0
+            agcPeak += (combinedLow - agcPeak) * vibeAlpha(dt, tau: 0.095)
         } else {
-            agcPeak = max(0.016, agcPeak * 0.9964)
+            if combinedLow < agcPeak * 0.35 {
+                quietPostDropElapsed = min(2.0, quietPostDropElapsed + dt)
+            } else {
+                quietPostDropElapsed = 0.0
+            }
+            let genuinePostDropVerse = quietPostDropElapsed >= 0.55
+            let relTau: Float = fastAGC ? 0.12 : (genuinePostDropVerse ? 0.95 : 2.75)
+            agcPeak = max(0.016, agcPeak * vibeDecay(dt, tau: relTau))
         }
 
         let normFactor = 1.0 / max(agcPeak, 0.016)
         let subNorm    = min(1.0, rawSub * normFactor)
+        // Keep kickNorm on the clean 2048-point 86–175 Hz band (exact V4 23.4 Hz resolution — zero 808 bleed!)
         let kickNorm   = min(1.0, rawKick * normFactor)
+        let fastKickNorm = min(1.0, fastKickRaw * normFactor)
         let rhythmNorm = min(1.0, rawRhythm * normFactor)
 
-        subAvg    = subAvg * 0.94 + subNorm * 0.06
-        kickAvg   = kickAvg * 0.90 + kickNorm * 0.10
-        rhythmAvg = rhythmAvg * 0.90 + rhythmNorm * 0.10
+        // #78 Sub-Bass Tightness (crest factor: sharp staccato kick vs smooth sustained 808)
+        let subTightRaw = fastSubRaw / max(rawSub, 1e-5)
+        let subBassTightness = min(1.0, max(0.0, (subTightRaw - 0.85) / 1.35))
 
-        let kickDelta = max(0, kickNorm - prevKickVal)
-        let rhythmDelta = max(0, rhythmNorm - prevRhythmVal)
+        subAvg    += (subNorm - subAvg) * vibeAlpha(dt, tau: 0.16)
+        kickAvg   += (kickNorm - kickAvg) * vibeAlpha(dt, tau: 0.095)
+        rhythmAvg += (rhythmNorm - rhythmAvg) * vibeAlpha(dt, tau: 0.095)
+
+        let kickDelta = max(0, kickNorm - prevKickVal) * (0.010 / dt)
+        let fastKickDelta = max(0, fastKickNorm - prevFastKickVal) * (0.010 / dt)
+        // Fast 10.7 ms beater assist ONLY amplifies genuine rising 2048-point kick transients (never sustained 808s!)
+        let fastAssistDelta: Float = (kickDelta > 0.035 && kickNorm > kickAvg * 1.12) ? (fastKickDelta * 0.65) : 0.0
+        let effectiveKickDelta = max(kickDelta, fastAssistDelta)
+        let rhythmDelta = max(0, rhythmNorm - prevRhythmVal) * (0.010 / dt)
         prevKickVal = kickNorm
+        prevFastKickVal = fastKickNorm
         prevRhythmVal = rhythmNorm
 
+        // #65 Rock/Metal Double-Kick dynamic 52 ms cooldown strictly above 155 BPM
+        let kickCooldown: CFTimeInterval = beatGrid.currentBPM > 155.0 ? 0.052 : 0.090
         var kickOnset: Float = 0
-        if (now - lastKickOnsetTime) > 0.090,
+        if (now - lastKickOnsetTime) > kickCooldown,
            kickNorm > 0.21,
-           kickNorm > kickAvg * 1.24 || (kickDelta > 0.088 && kickNorm > 0.28) {
-            kickOnset = min(1.0, (kickNorm - kickAvg * 0.62) * 1.62 + kickDelta * 0.95)
+           kickNorm > kickAvg * 1.24 || (effectiveKickDelta > 0.088 && kickNorm > 0.28) {
+            kickOnset = min(1.0, (kickNorm - kickAvg * 0.62) * 1.62 + effectiveKickDelta * 0.95)
             lastKickOnsetTime = now
         }
 
+        // Studio Accessory DSP inputs (#15, #16, #17, #92, #122, #65–#70)
+        let hatBandNorm    = min(1.0, powerBandRMS(power2048, binRange(2800, 6000)) * 2.2 / max(midAgcPeak, 0.012))
+        let crashBandNorm  = min(1.0, powerBandRMS(power2048, binRange(3500, 10000)) * 2.0 / max(midAgcPeak, 0.012))
+        let snareBodyNorm  = min(1.0, powerBandRMS(power2048, binRange(180, 280)) * 1.8 * normFactor)
+        let snapBandNorm   = min(1.0, powerBandRMS(fastPower512, fastBinRange(1200, 4200)) * 2.1 / max(midAgcPeak, 0.012))
+        let chordBandNorm  = min(1.0, powerBandRMS(power2048, binRange(180, 900)) * 1.8 / max(midAgcPeak, 0.014))
+        let crunchBandNorm = min(1.0, powerBandRMS(power2048, binRange(420, 1400)) * 1.8 / max(midAgcPeak, 0.014))
+        let pluckBandNorm  = min(1.0, powerBandRMS(power2048, binRange(140, 650)) * 1.8 / max(midAgcPeak, 0.014))
+        let padSubNorm     = min(1.0, powerBandRMS(power2048, binRange(66, 130)) * 2.0 * normFactor)
+
+        // #16 Single-pass Side/Mid stereo width (0 when Side-FFT elided)
+        let widthRatio: Float
+        if sideComputed {
+            let midE = powerBandTotal(power2048, binRange(240, 3200))
+            let sideE = powerBandTotal(sidePower2048, binRange(240, 3200))
+            widthRatio = sideE / max(midE, 1e-5)
+        } else {
+            widthRatio = 0
+        }
+
+        // Fast rhythm onset fused with #92 Snare-Wire & Clap Spectral Flux
         var rhythmOnset: Float = 0
-        if (now - lastRhythmOnsetTime) > 0.080,
+        if (now - lastRhythmOnsetTime) > 0.075,
            rhythmNorm > 0.20,
-           rhythmNorm > rhythmAvg * 1.28 || (rhythmDelta > 0.082 && rhythmNorm > 0.26) {
+           rhythmNorm > rhythmAvg * 1.26 || (rhythmDelta > 0.080 && rhythmNorm > 0.25) {
             rhythmOnset = min(1.0, (rhythmNorm - rhythmAvg * 0.65) * 1.52 + rhythmDelta * 0.88)
             lastRhythmOnsetTime = now
         }
 
-        // 3a. V4 Rolling ~2.5 s Energy-Contrast Drop-Bloom Detector (synchronized across VibeEngine + VibeLightEngine)
+        // #68 Phonk / Dubstep / Hardstyle Brickwall Flux (strictly when kickAvg > 0.68)
+        var brickwallFlux: Float = 0
+        if kickAvg > 0.68 {
+            let bwRange = binRange(200, 2600)
+            var bwNum = 0.0, bwDen = 0.0
+            for b in bwRange {
+                let w = Double(power2048[b])
+                bwNum += w * (Double(b) * binHz)
+                bwDen += w
+            }
+            if bwDen > 1e-9 {
+                let cHz = bwNum / bwDen
+                let shift = abs(log2(max(100.0, cHz) / max(100.0, prevBrickwallCentroid))) / Double(dt)
+                prevBrickwallCentroid += (cHz - prevBrickwallCentroid) * Double(vibeAlpha(dt, tau: 0.08))
+                brickwallFlux = min(1.0, max(0.0, Float(shift - 1.2) * 0.35))
+            }
+        }
+
+        // 3a. Rolling ~2.5 s Energy-Contrast Drop-Bloom Detector (dt-invariant AA-4 / #93)
         let macroEnergy = min(1.0, subNorm * 0.48 + kickNorm * 0.36 + midHarmonyNorm * 0.16)
-        shortDropEnergy += (macroEnergy - shortDropEnergy) * 0.12
-        longDropBaseline += (macroEnergy - longDropBaseline) * 0.004 // ~2.5 s rolling window at 100 Hz
+        shortDropEnergy += (macroEnergy - shortDropEnergy) * vibeAlpha(dt, tau: 0.078)
+        longDropBaseline += (macroEnergy - longDropBaseline) * vibeAlpha(dt, tau: 2.50)
         dropWarmupFrames = min(120, dropWarmupFrames + 1)
 
-        if dropWarmupFrames >= 55,
+        if dropWarmupFrames >= 45,
            (now - lastDropBloomTime) > 1.35,
            shortDropEnergy > 0.44,
-           shortDropEnergy > max(0.08, longDropBaseline) * 1.68,
+           shortDropEnergy > max(0.08, longDropBaseline) * 1.65,
            (kickOnset > 0.22 || subNorm > 0.54) {
             let ratio = shortDropEnergy / max(0.08, longDropBaseline)
-            dropBloomValue = min(1.0, max(0.45, (ratio - 1.50) * 0.92))
+            dropBloomValue = min(1.0, max(0.45, (ratio - 1.48) * 0.92))
             lastDropBloomTime = now
         } else {
-            dropBloomValue *= expf(-0.010 / 0.45)
+            dropBloomValue *= vibeDecay(dt, tau: 0.45)
             if dropBloomValue < 0.005 { dropBloomValue = 0 }
         }
 
-        // 3a-mic. Live Mic Broadband Clap / Snap / Desk-Tap Trigger
+        // 3a-mic. Live Mic Broadband Clap / Desk-Tap (#35) / Beatbox & Room Instrument (#121)
         var clapOnset: Float = 0
+        var clapBrightness: Float = 0.5
+        var beatboxSnap: Float = 0
+        var roomInstrumentHz: Double = 0
         if isLiveMic {
-            let broadbandRaw = bandRMS(magnitudes, binRange(250, 4500)) * 2.2
+            let broadbandRaw = powerBandRMS(fastPower512, fastBinRange(250, 4500)) * 2.2
             let broadbandNorm = min(1.0, broadbandRaw / max(midAgcPeak, 0.012))
-            let broadbandDelta = max(0, broadbandNorm - prevMicBroadband)
+            let broadbandDelta = max(0, broadbandNorm - prevMicBroadband) * (0.010 / dt)
             prevMicBroadband = broadbandNorm
 
-            if (now - lastClapOnsetTime) > 0.14 {
-                if pendingClap >= 0.30 && (broadbandDelta > 0.10 || broadbandNorm > 0.38) {
+            let selfEcho = vibeLink?.isTapticSelfEchoWindow(at: now) ?? false // #107
+            if !selfEcho && (now - lastClapOnsetTime) > 0.14 {
+                if pendingClap >= 0.30 && (broadbandDelta > 0.09 || broadbandNorm > 0.36) {
                     clapOnset = min(1.0, max(pendingClap, broadbandDelta * 1.35))
                     lastClapOnsetTime = now
-                } else if broadbandDelta > 0.34 && broadbandNorm > 0.52 {
+                } else if broadbandDelta > 0.32 && broadbandNorm > 0.48 {
                     clapOnset = min(1.0, broadbandDelta * 1.45)
                     lastClapOnsetTime = now
                 }
             }
+
+            // #35 Desk-tap brightness: low woody palm thud (120–450 Hz) vs sharp knuckle/nail tick (1.2–4.5 kHz)
+            if clapOnset > 0.05 {
+                let woodLow = powerBandTotal(power2048, binRange(120, 450))
+                let snapHi  = powerBandTotal(power2048, binRange(1200, 4500))
+                clapBrightness = min(1.0, max(0.0, snapHi / max(woodLow + snapHi, 1e-5)))
+            }
+
+            // #121 Beatbox snap & room harmonic instrument lock (octave-folded into 60–150 Hz)
+            beatboxSnap = (!selfEcho && broadbandDelta > 0.22 && clapBrightness > 0.45)
+                ? min(1.0, broadbandDelta * 1.2)
+                : 0
+            let instRange = binRange(65, 440)
+            var iBestBin = instRange.lowerBound
+            var iBestPow: Float = 0
+            var iSumPow: Float = 0
+            for b in instRange {
+                let p = power2048[b]
+                iSumPow += p
+                if p > iBestPow { iBestPow = p; iBestBin = b }
+            }
+            let iMean = iSumPow / Float(max(1, instRange.count))
+            if iBestPow > iMean * 4.5 && iBestPow > 1e-6 {
+                var hz = Double(iBestBin) * binHz
+                while hz > 150.0 { hz *= 0.5 }
+                while hz < 60.0  { hz *= 2.0 }
+                roomInstrumentHz = max(60.0, min(150.0, hz))
+            }
         }
 
-        // 3b. CINEMA IMAX / DUALSENSE ENGINE (Cinema Mode ONLY — Zero Heap Allocations)
-        //     • Uses true total band energy (sqrt(sumSq), not per-bin average) so wide speech bands
-        //       compare fairly against narrow sub-bass LFE bands!
-        //     • Strict < 78 Hz LFE band sits cleanly BELOW deep male voice fundamentals (90–140 Hz),
-        //       so even deep male narrators stay serene while explosions, thunder, score & footsteps boom!
+        // 3b. CINEMA IMAX / DUALSENSE ENGINE (#102 Broadband Action + #103 P/B Plosive Rejection)
         var cinemaLFENorm: Float = 0
         var cinemaImpactNorm: Float = 0
         var cinemaDialogMaskOut: Float = 1.0
 
         if runCinemaDSP {
-            computeMagnitudes2048(source: sideTimeBuffer, into: &sideMagnitudes)
+            let lfeRange    = binRange(26, 78)
+            let impactRange = binRange(45, 155)
+            let speechRange = binRange(260, 3200)
+            let actionRange = binRange(155, 3800)
 
-            func bandTotalEnergy(_ spec: [Float], _ range: Range<Int>) -> Float {
-                var sumSq: Float = 0
-                for b in range {
-                    let m = spec[b]
-                    sumSq += m * m
-                }
-                return sqrtf(sumSq)
-            }
-
-            let lfeRange    = binRange(26, 78)     // Strictly below human vocal fundamentals (85+ Hz)!
-            let impactRange = binRange(45, 155)    // Physical footstep / punch / slam thud zone
-            let speechRange = binRange(260, 3200)  // Core human dialog formant band
-
-            let lfeEnergy    = bandTotalEnergy(magnitudes, lfeRange)
-            let impactEnergy = bandTotalEnergy(magnitudes, impactRange)
+            let lfeEnergy    = powerBandTotal(power2048, lfeRange)
+            let impactEnergy = powerBandTotal(power2048, impactRange)
+            let actionMidE   = powerBandTotal(power2048, actionRange)
+            let actionSideE  = sideComputed ? powerBandTotal(sidePower2048, actionRange) : 0
 
             // Center-panned dialog total energy (Wiener Mid/Side in 260–3,200 Hz)
             var speechSqSum: Float = 0
             for b in speechRange {
-                let m = magnitudes[b]
-                let s = sideMagnitudes[b]
-                let midP = m * m
-                let wiener = max(0.0, (midP - 1.15 * s * s) / (midP + 1e-12))
+                let midP = power2048[b]
+                let sideP = sideComputed ? sidePower2048[b] : 0
+                let wiener = max(0.0, (midP - 1.15 * sideP) / (midP + 1e-12))
                 speechSqSum += midP * wiener
             }
             let dialogEnergy = sqrtf(speechSqSum)
 
-            // High-floor slow Cinema AGC: preserves theater dynamic contrast (quiet talking never boosted!)
-            let cinemaPeakDrive = max(lfeEnergy * 1.25, impactEnergy * 0.95)
-            if cinemaPeakDrive > cinemaAgcPeak {
-                cinemaAgcPeak += (cinemaPeakDrive - cinemaAgcPeak) * 0.12
+            // #103 Podcast P/B plosive rejection: brief (< 70 ms) center-mono < 78 Hz pop inside speech
+            let lfeSideE = sideComputed ? powerBandTotal(sidePower2048, lfeRange) : 0
+            let lfeIsCenterMono = lfeSideE < lfeEnergy * 0.14
+            if lfeEnergy > 0.015 && lfeIsCenterMono && dialogEnergy > 0.014 {
+                plosiveHoldTime += dt
             } else {
-                cinemaAgcPeak = max(0.095, cinemaAgcPeak * 0.9985)
+                plosiveHoldTime = 0
+            }
+            let isPlosivePop = lfeIsCenterMono && dialogEnergy > 0.014 && plosiveHoldTime < 0.070 && (dialogEnergy / max(lfeEnergy, 1e-5)) > 0.75
+
+            let effectiveLFE = isPlosivePop ? 0.0 : lfeEnergy
+
+            let cinemaPeakDrive = max(effectiveLFE * 1.25, impactEnergy * 0.95)
+            if cinemaPeakDrive > cinemaAgcPeak {
+                cinemaAgcPeak += (cinemaPeakDrive - cinemaAgcPeak) * vibeAlpha(dt, tau: 0.078)
+            } else {
+                cinemaAgcPeak = max(0.095, cinemaAgcPeak * vibeDecay(dt, tau: 6.5))
             }
 
-            let rawLFEGate      = lfeEnergy / max(cinemaAgcPeak, 0.095)
+            let rawLFEGate      = effectiveLFE / max(cinemaAgcPeak, 0.095)
             let rawImpactScaled = impactEnergy / max(cinemaAgcPeak, 0.095)
 
-            // Active Dialog Suppression:
-            // Pure talking (female OR deep male) has strong dialogEnergy (260–3.2 kHz) and tiny < 78 Hz LFE.
-            // Real explosions, score swells, footsteps & hits have strong < 78 Hz LFE OR low-impact dominance!
-            let dialogToLFE    = dialogEnergy / max(lfeEnergy, 1e-5)
+            let dialogToLFE    = dialogEnergy / max(effectiveLFE, 1e-5)
             let dialogToImpact = dialogEnergy / max(impactEnergy, 1e-5)
-            let hasRealLFE     = lfeEnergy > 0.032 && dialogToLFE < 1.85
-            let hasLowImpact   = impactEnergy > 0.045 && dialogToImpact < 0.72 && lfeEnergy > 0.014
-            let isPureDialog   = !hasRealLFE && !hasLowImpact && (dialogEnergy > 0.015 || dialogToLFE > 1.85)
+            let hasRealLFE     = effectiveLFE > 0.032 && dialogToLFE < 1.85
+            let hasLowImpact   = impactEnergy > 0.045 && dialogToImpact < 0.72 && effectiveLFE > 0.014
+
+            // #102 Broadband / stereo action transients (gunshots, sword clashes, punches on YouTube)
+            let actionBroadband = actionMidE + actionSideE * 1.35
+            let actionDelta = max(0, actionBroadband - cinemaBroadbandPrev) * (0.010 / dt)
+            cinemaBroadbandPrev += (actionBroadband - cinemaBroadbandPrev) * vibeAlpha(dt, tau: 0.045)
+            let actionStereoWide = actionSideE / max(actionMidE, 1e-5) > 0.28
+            let hasBroadbandAction = actionStereoWide && actionDelta > 0.075 && actionBroadband > cinemaAgcPeak * 0.55
+
+            let isPureDialog = !hasRealLFE && !hasLowImpact && !hasBroadbandAction && (dialogEnergy > 0.015 || dialogToLFE > 1.85)
 
             let targetDialogGate: Float = isPureDialog ? 0.0 : 1.0
-            let gateCoeff: Float = targetDialogGate > smoothDialogGate ? 0.72 : 0.42
-            smoothDialogGate += (targetDialogGate - smoothDialogGate) * gateCoeff
+            smoothDialogGate += (targetDialogGate - smoothDialogGate) * vibeAlpha(dt, tau: targetDialogGate > smoothDialogGate ? 0.008 : 0.018)
             cinemaDialogMaskOut = smoothDialogGate
 
-            // LFE theater rumble (strictly gated above physical sub floor)
             let lfeAboveFloor = max(0.0, rawLFEGate - 0.12) / 0.88
             cinemaLFENorm = min(1.0, lfeAboveFloor * smoothDialogGate)
 
-            // Physical shockwave / footstep / punch impulse
-            let gatedImpact = rawImpactScaled * smoothDialogGate
-            cinemaImpactAvg = cinemaImpactAvg * 0.92 + gatedImpact * 0.08
-            let impactDelta = max(0, gatedImpact - prevCinemaImpact)
+            let broadbandImpactBoost: Float = hasBroadbandAction ? min(0.85, actionDelta * 3.8) : 0
+            let gatedImpact = max(rawImpactScaled * smoothDialogGate, broadbandImpactBoost)
+            cinemaImpactAvg += (gatedImpact - cinemaImpactAvg) * vibeAlpha(dt, tau: 0.12)
+            let impactDelta = max(0, gatedImpact - prevCinemaImpact) * (0.010 / dt)
             prevCinemaImpact = gatedImpact
 
             if (now - lastCinemaImpactTime) > 0.075,
-               smoothDialogGate > 0.55,
+               (smoothDialogGate > 0.55 || hasBroadbandAction),
                gatedImpact > 0.18,
-               gatedImpact > cinemaImpactAvg * 1.32 || (impactDelta > 0.12 && gatedImpact > 0.24) {
+               gatedImpact > cinemaImpactAvg * 1.30 || (impactDelta > 0.12 && gatedImpact > 0.24) {
                 cinemaImpactNorm = min(1.0, (gatedImpact - cinemaImpactAvg * 0.48) * 1.55 + impactDelta * 1.05)
                 lastCinemaImpactTime = now
             }
         }
 
-        // 4. VELVET VOICE VOCAL ARTICULATION ENGINE (Lyrics & Full Song ONLY — Zero Heap Allocations)
-        //    Combines:
-        //    • 21.3 ms (1024-pt) crisp phoneme window for razor-sharp syllables & consonants
-        //    • Wiener stereo center isolation (|M|^2 - 1.25|S|^2) stripping wide instruments & bass
-        //    • 512-pt Boersma Hann-normalized ACF + Octave-proof Harmonic-minus-Valley Comb pitch tracking
-        //    • Tilt-matched Harmonic-Comb + 12 kHz Order-14 LPC ordered formant assignment (F1/F2 <= 2,320 Hz)
-        //    • Onset-reset 3-frame median filter + warm 1,650–2,340 Hz airy consonant whisper detector
+        // 4. VELVET VOICE V5 (#95 75–680 Hz + #96 Dual-Formant Vocal-vs-Synth Rejection + AA-1 dynamic binRange)
         var vocalNorm: Float = 0
         var syllableOnset: Float = 0
         var vocalTonality: Float = 0
@@ -2910,21 +2513,17 @@ final class AudioAnalyzer: @unchecked Sendable {
         var consonantHz: Double = 2050.0
         var outF1Amp: Float = 0.55
         var outF2Amp: Float = 0.45
-        var outF3Amp: Float = 0.0
+        let outF3Amp: Float = 0.0
 
         if runVocalDSP {
-            // 4a. Fine 2048-pt Side FFT (for Boersma 512-pt pitch ACF & Harmonic-Comb accuracy) +
-            //     Sharp 1024-pt (21.3 ms) Mid & Side FFTs (for razor-sharp phoneme LPC & consonant timing!)
-            computeMagnitudes2048(source: sideTimeBuffer, into: &sideMagnitudes)
             computeLatestMagnitudes1024(source2048: timeBuffer, into: &vocalMidMag1024)
             computeLatestMagnitudes1024(source2048: sideTimeBuffer, into: &vocalSideMag1024)
 
-            let evalHalf = evalFFTSize / 2 // 256 bins at 23.4 Hz (0..6 kHz)
-            let acfHalf  = acfFFTSize / 2  // 128 bins at 46.9 Hz (0..6 kHz)
-            let phonemeBinHz = sampleRate / Double(vocalFFTSize) // ~46.875 Hz
-            let fsEff = phonemeBinHz * Double(acfFFTSize)        // ~12,000 Hz effective vocal fs
+            let evalHalf = evalFFTSize / 2
+            let acfHalf  = acfFFTSize / 2
+            let phonemeBinHz = sampleRate / Double(vocalFFTSize)
+            let fsEff = phonemeBinHz * Double(acfFFTSize) // ~12,000 Hz at 48 kHz
 
-            // Build fine (23.4 Hz) Wiener center vocal spectrum (140 Hz – 5,600 Hz) + 512-pt Pitch Power
             acfReal512[0] = 0
             for b in 1..<evalHalf {
                 let freq = Double(b) * binHz
@@ -2934,20 +2533,17 @@ final class AudioAnalyzer: @unchecked Sendable {
                     continue
                 }
                 let m = magnitudes[b]
-                let s = sideMagnitudes[b]
-                let midP = m * m
-                let wiener = max(0.0, (midP - 1.25 * s * s) / (midP + 1e-12))
+                let midP = power2048[b]
+                let sideP = sideComputed ? sidePower2048[b] : 0
+                let wiener = max(0.0, (midP - 1.25 * sideP) / (midP + 1e-12))
                 var bp: Float = 1.0
                 if freq < 210.0 { bp = Float((freq - 140.0) / 70.0) }
                 else if freq > 4600.0 { bp = Float((5600.0 - freq) / 1000.0) }
                 let v = m * sqrtf(wiener) * bp
                 centerVocalFine[b] = v
-                // Pitch ACF strictly uses 150–3,200 Hz harmonics (immune to bass < 140 Hz & hi-hats > 3.2 kHz)
                 acfReal512[b] = (freq <= 3200.0) ? (v * v) : 0
             }
 
-            // Build razor-sharp 21.3 ms (46.9 Hz) Wiener center phoneme spectrum (140 Hz – 5,600 Hz smooth taper,
-            // no artificial brick wall at 4.3 kHz so all 14 LPC poles lock cleanly onto F1, F2, F3!)
             var maxPhonemePow: Float = 0
             for b in 0..<acfHalf {
                 let freq = Double(b) * phonemeBinHz
@@ -2968,11 +2564,11 @@ final class AudioAnalyzer: @unchecked Sendable {
                 if p > maxPhonemePow { maxPhonemePow = p }
             }
 
-            // 4b. Aliasing-Free 512-pt Boersma Hann-Normalized Pitch ACF + Octave-Proof Harmonic-minus-Valley Comb
+            // #95 Extended 75–680 Hz Boersma Hann-Normalized Pitch ACF + Harmonic-minus-Valley Comb
             inversePower512ToACF(into: &pitchACF512)
             let acfZero = max(pitchACF512[0], 1e-12)
-            let minLag = max(4, Int(floor(fsEff / 400.0)))         // ~30 (400 Hz)
-            let maxLag = min(evalHalf - 8, Int(ceil(fsEff / 85.0))) // ~141 (85 Hz) << 512 (zero wrap-around!)
+            let minLag = max(4, Int(floor(fsEff / 680.0)))
+            let maxLag = min(evalHalf - 8, Int(ceil(fsEff / 75.0)))
 
             var bestPitchHz = trackedF0
             var bestACFPeak: Float = 0
@@ -2985,9 +2581,6 @@ final class AudioAnalyzer: @unchecked Sendable {
                     let r = max(0, min(1.0, rawR / hannNorm))
                     let candF0 = fsEff / Double(lag)
 
-                    // Octave-proof Harmonic-minus-Valley Comb:
-                    // Real f0 has peaks at h*f0 AND deep empty valleys at (h + 0.5)*f0!
-                    // Double-pitch 2*f0 hits odd harmonics in its valleys -> penalized cleanly!
                     var harmPeakSum: Float = 0
                     var valleySum: Float = 0
                     let startH = candF0 < 165.0 ? 2 : 1
@@ -3008,8 +2601,7 @@ final class AudioAnalyzer: @unchecked Sendable {
                         }
                     }
                     let combContrast = max(0, (harmPeakSum - 0.85 * valleySum) / max(harmPeakSum + valleySum, 1e-6))
-
-                    let octDist = abs(log2(candF0 / max(80.0, trackedF0)))
+                    let octDist = abs(log2(candF0 / max(75.0, trackedF0)))
                     let continuity: Float = wasVoicedPrev ? Float(1.0 / (1.0 + octDist * 0.22)) : 1.0
                     let score = (r * 0.62 + combContrast * 0.38) * continuity
 
@@ -3029,7 +2621,7 @@ final class AudioAnalyzer: @unchecked Sendable {
                 }
             }
 
-            // 4c. Pre-Emphasized (0.94 tilt — matching nospeaker!) 21.3 ms Phoneme LPC (Order 14 @ 12 kHz)
+            // 4c. Pre-Emphasized (0.94 tilt) 21.3 ms Phoneme LPC (Order 14)
             let lpcFloor = maxPhonemePow * 1e-5
             acfReal256[0] = lpcFloor
             for b in 1..<acfHalf {
@@ -3061,7 +2653,9 @@ final class AudioAnalyzer: @unchecked Sendable {
                 lpcValid = err > 0
             }
 
-            // Evaluate 1 / |A(e^jw)| on 512-pt fine grid (256 bins at 23.4 Hz spacing)
+            // AA-1 fix: dynamic binRange(210, 4030) instead of hardcoded b >= 9 && b < 172
+            let lpcScanLo = max(1, Int(floor(210.0 / binHz)))
+            let lpcScanHi = min(evalHalf, Int(ceil(4030.0 / binHz)))
             var maxLPC: Float = 1e-6
             if lpcValid, let fftSetup512 {
                 for i in 0..<evalFFTSize { lpcAPad512[i] = 0 }
@@ -3080,19 +2674,18 @@ final class AudioAnalyzer: @unchecked Sendable {
                 for b in 0..<evalHalf {
                     let v = 1.0 / sqrtf(max(lpcMagSq512[b], 1e-8))
                     lpcEnvelope[b] = v
-                    if b >= 9 && b < 172 && v > maxLPC { maxLPC = v }
+                    if b >= lpcScanLo && b < lpcScanHi && v > maxLPC { maxLPC = v }
                 }
             } else {
                 for b in 0..<evalHalf {
                     lpcEnvelope[b] = centerVocalFine[b]
-                    if b >= 9 && b < 172 && centerVocalFine[b] > maxLPC { maxLPC = centerVocalFine[b] }
+                    if b >= lpcScanLo && b < lpcScanHi && centerVocalFine[b] > maxLPC { maxLPC = centerVocalFine[b] }
                 }
             }
 
-            // 4d. Pre-Emphasized Harmonic-Comb Vocal Sieve (samples ONLY the singer's integer harmonics k * f0
-            //     WITH the exact same 0.94 pre-emphasis tilt as LPC so F2 and F3 shine with full clarity!)
+            // 4d. Pre-Emphasized Harmonic-Comb Vocal Sieve (#95 75–680 Hz)
             for b in 0..<evalHalf { harmonicEnvelope[b] = 0 }
-            let clampedPitch = max(85.0, min(390.0, bestPitchHz))
+            let clampedPitch = max(75.0, min(680.0, bestPitchHz))
             var prevHarmBin = -1
             var prevHarmVal: Float = 0
             var maxHarm: Float = 1e-6
@@ -3121,7 +2714,6 @@ final class AudioAnalyzer: @unchecked Sendable {
                 prevHarmVal = hVal
             }
 
-            // Fuse tilt-matched LPC vocal-tract curve + Harmonic-Comb vocal sieve!
             let useHarmonicFusion = bestACFPeak > 0.25
             let invLPC = 1.0 / maxLPC
             let invHarm = 1.0 / maxHarm
@@ -3135,7 +2727,6 @@ final class AudioAnalyzer: @unchecked Sendable {
                 }
             }
 
-            // 4e. Ordered Linguistic Formant Assignment (`F1 < F2`) on Fused Vocal-Tract Envelope
             let formants = extractOrderedFormants(binHz: binHz, pitchHz: clampedPitch)
             let rawF1Hz = formants.f1Hz
             let rawF1Amp = formants.f1Amp
@@ -3143,7 +2734,6 @@ final class AudioAnalyzer: @unchecked Sendable {
             let rawF2Amp = formants.f2Amp
             let rawF3Hz = formants.f3Hz
 
-            // 4f. Vocal Presence, Tonality & Full-Band Center Sibilance/Plosive Detector (2.6–8.2 kHz!)
             let tonalRange = binRange(260, 2900)
             var peakBin: Float = 0, meanBin: Float = 0
             for b in tonalRange {
@@ -3155,7 +2745,6 @@ final class AudioAnalyzer: @unchecked Sendable {
             let crestRatio = peakBin / max(meanBin, 1e-6)
             vocalTonality = min(1.0, max(0.0, (crestRatio - 1.70) / 3.3))
 
-            // Measure vocal vowel energy on sharp 21.3 ms phoneme spectrum for instant syllable timing
             func phonemeBandRMS(_ loHz: Double, _ hiHz: Double) -> Float {
                 let lo = max(1, Int(floor(loHz / phonemeBinHz)))
                 let hi = min(acfHalf - 1, max(lo + 1, Int(ceil(hiHz / phonemeBinHz))))
@@ -3164,8 +2753,6 @@ final class AudioAnalyzer: @unchecked Sendable {
                 return sqrtf(s / Float(max(1, hi - lo)))
             }
 
-            // Full-band center-panned sibilance & plosive scan (2,600–8,200 Hz on crisp 21.3 ms 1024-pt FFT):
-            // Catches real English /s/ (4.5–8 kHz), /sh/ (2.6–5 kHz), /t, k, ch, f/ while rejecting wide stereo cymbals!
             let vocalHalf1024 = vocalFFTSize / 2
             let sibLoBin = max(1, Int(floor(2600.0 / phonemeBinHz)))
             let sibHiBin = min(vocalHalf1024 - 1, Int(ceil(8200.0 / phonemeBinHz)))
@@ -3187,8 +2774,7 @@ final class AudioAnalyzer: @unchecked Sendable {
 
             let vowelCore  = phonemeBandRMS(220, 950)
             let vowelForm2 = phonemeBandRMS(950, 2650)
-            // Compute wide stereo cymbal energy on the EXACT same 21.3 ms 1024-pt window as rawSibilantCenter
-            // so brand-new hi-hat transients never outrun the 42.6 ms 2048-pt window!
+            let upperHarsh = phonemeBandRMS(3400, 5400)
             let cymLoBin = max(1, Int(floor(4200.0 / phonemeBinHz)))
             let cymHiBin = min(vocalHalf1024 - 1, Int(ceil(11000.0 / phonemeBinHz)))
             var cymSqSum: Float = 0
@@ -3207,24 +2793,29 @@ final class AudioAnalyzer: @unchecked Sendable {
                 drumRejectMask *= 0.16
             }
 
+            // #96 Dual-Formant Vocal-vs-Synth Rejection:
+            // Reject single-tone pure sine drones (missing F2 resonance) and buzzy un-sculpted saw/square
+            // synth leads whose 3.4–5.4 kHz energy overpowers natural vocal formant roll-off.
+            let f2Ratio = rawF2Amp / max(rawF1Amp, 1e-5)
+            let hasDualFormant = (rawF2Hz - rawF1Hz >= 210.0) && (f2Ratio > 0.05) && (vowelForm2 > 0.0005 || vowelCore > 0.001)
+            let isBuzzySynthLead = upperHarsh > (vowelCore + vowelForm2) * 0.95 && bestACFPeak > 0.55
+            if !hasDualFormant { drumRejectMask *= 0.30 }
+            if isBuzzySynthLead { drumRejectMask *= 0.35 }
+
             let vocalClean = combinedVocalRaw * drumRejectMask
             if vocalClean > vocalAgcPeak {
-                vocalAgcPeak += (vocalClean - vocalAgcPeak) * 0.14
+                vocalAgcPeak += (vocalClean - vocalAgcPeak) * vibeAlpha(dt, tau: 0.066)
             } else {
-                vocalAgcPeak = max(0.008, vocalAgcPeak * 0.9955)
+                vocalAgcPeak = max(0.008, vocalAgcPeak * vibeDecay(dt, tau: 2.2))
             }
 
             vocalNorm = min(1.0, vocalClean / max(vocalAgcPeak, 0.008))
-            vocalAvg = vocalAvg * 0.90 + vocalNorm * 0.10
-            let vocalDelta = max(0, vocalNorm - prevVocalVal)
+            vocalAvg += (vocalNorm - vocalAvg) * vibeAlpha(dt, tau: 0.095)
+            let vocalDelta = max(0, vocalNorm - prevVocalVal) * (0.010 / dt)
             prevVocalVal = vocalNorm
 
-            // Independent Soft Airy Sibilance & Plosive Detector ("s, sh, t, k, ch, f, p")
-            // Stricter wide-cymbal rejection (< 0.85) + vocal-context gating prevents instrumental
-            // drum breaks & hi-hats from EVER firing static zaps, while mapping real speech sibilance
-            // (2.6–8.2 kHz) into warm airy 1,650–2,340 Hz (zero 3–4 kHz screech!).
             let sibilantNorm = min(1.0, (rawSibilantCenter / max(vocalAgcPeak, 0.012)) * 0.82)
-            let consonantDelta = max(0, sibilantNorm - prevConsonantVal)
+            let consonantDelta = max(0, sibilantNorm - prevConsonantVal) * (0.010 / dt)
             prevConsonantVal = sibilantNorm
 
             let sibilanceToVowelRatio = rawSibilantCenter / max(vowelCore + vowelForm2 * 0.62, 1e-5)
@@ -3238,24 +2829,19 @@ final class AudioAnalyzer: @unchecked Sendable {
             )
 
             isVoiced = !isUnvoicedConsonant && (bestACFPeak > 0.24 || vocalTonality > 0.34) && vocalNorm > 0.055
-            if isVoiced {
-                lastVoicedVocalTime = now
-            }
+            if isVoiced { lastVoicedVocalTime = now }
 
             if isUnvoicedConsonant || (!isVoiced && allowConsonant && sibilantNorm > 0.15) {
                 consonantEnergy = min(1.0, sibilantNorm + consonantDelta * 0.42)
                 if sibCentroidDen > 1e-10 {
-                    // Map real acoustic sibilance (2.6–8.2 kHz) into warm, pleasant airy band (1,650–2,340 Hz)
                     let realCentroid = max(2600.0, min(8200.0, sibCentroidNum / sibCentroidDen))
                     let t = (realCentroid - 2600.0) / (8200.0 - 2600.0)
                     consonantHz = 1650.0 + t * 690.0
                 }
             }
 
-            // Zero-lag 3-frame median filter with INSTANT reset on fresh voiced syllable onsets!
-            // Applies a smooth soft knee above 2,020 Hz on F2 so vowels stay distinct while strictly <= 2,320 Hz!
             if vocalNorm > 0.055 {
-                let cF0 = max(85.0, min(340.0, bestPitchHz))
+                let cF0 = max(75.0, min(680.0, bestPitchHz)) // #95 expanded range
                 let cF1 = max(235.0, min(920.0, rawF1Hz))
                 let softF2: Double = rawF2Hz <= 2020.0
                     ? max(620.0, rawF2Hz)
@@ -3264,17 +2850,12 @@ final class AudioAnalyzer: @unchecked Sendable {
                 let cF3 = max(1750.0, min(2400.0, rawF3Hz))
 
                 if isVoiced && !wasVoicedPrev {
-                    if bestACFPeak > 0.22 {
-                        medF0.reset(cF0)
-                        trackedF0 = cF0
-                    }
+                    if bestACFPeak > 0.22 { medF0.reset(cF0); trackedF0 = cF0 }
                     medF1.reset(cF1); trackedF1 = cF1
                     medF2.reset(cF2); trackedF2 = cF2
                     medF3.reset(cF3); trackedF3 = cF3
                 } else {
-                    if bestACFPeak > 0.22 {
-                        trackedF0 = medF0.push(cF0)
-                    }
+                    if bestACFPeak > 0.22 { trackedF0 = medF0.push(cF0) }
                     trackedF1 = medF1.push(cF1)
                     trackedF2 = medF2.push(cF2)
                     trackedF3 = medF3.push(cF3)
@@ -3282,11 +2863,9 @@ final class AudioAnalyzer: @unchecked Sendable {
             }
             wasVoicedPrev = isVoiced
 
-            // Pure F1 + F2 Velvet Voice normalization (retires screechy 3–4 kHz F3)
             let ampSum = max(rawF1Amp + rawF2Amp, 1e-6)
             outF1Amp = rawF1Amp / ampSum
             outF2Amp = rawF2Amp / ampSum
-            outF3Amp = 0.0
 
             if (now - lastSyllableOnsetTime) > 0.065,
                vocalNorm > 0.14,
@@ -3296,7 +2875,125 @@ final class AudioAnalyzer: @unchecked Sendable {
             }
         }
 
-        // 5. Symmetrical 21-bar visualizer (ONLY computed while the menu popover is open -> zero background CPU/allocations!)
+        // 4g. Live Mic Speech Gate (`.musicAndClaps` filters casual talking out of bass/beat/drop)
+        var effectiveSub = subNorm
+        var effectiveKick = kickNorm
+        var effectiveKickOnset = kickOnset
+        var effectiveRhythmOnset = rhythmOnset
+        if isLiveMic && liveMicFilter == .musicAndClaps && !runVocalDSP {
+            let speechMid = powerBandTotal(power2048, binRange(280, 2800))
+            let lowPunch = powerBandTotal(power2048, binRange(35, 160))
+            if speechMid > lowPunch * 2.1 && clapOnset < 0.15 {
+                let damp: Float = 0.18
+                effectiveSub *= damp
+                effectiveKick *= damp
+                effectiveKickOnset *= damp
+                effectiveRhythmOnset *= damp
+            }
+        }
+
+        // 5. Integrated V5 Trackers: StudioAccessoryDSP, BeatGridTracker, DropAndDynamics, Vibrato & VibeIntelligence
+        let studioOut = studioDSP.update(StudioAccessoryInput(
+            dt: dt,
+            hatBandNorm: hatBandNorm,
+            crashBandNorm: crashBandNorm,
+            snareBodyNorm: snareBodyNorm,
+            snapBandNorm: snapBandNorm,
+            chordBandNorm: chordBandNorm,
+            crunchBandNorm: crunchBandNorm,
+            pluckBandNorm: pluckBandNorm,
+            padSubNorm: padSubNorm,
+            widthRatio: widthRatio,
+            voicedGate: isVoiced ? max(vocalTonality, 0.5) : 0,
+            kickOnset: effectiveKickOnset,
+            rhythmOnset: effectiveRhythmOnset,
+            kickEnv: kickAvg,
+            kickNorm: effectiveKick,
+            bpm: beatGrid.currentBPM
+        ))
+
+        // Fuse #92 snareFlux into rhythmOnset with shared refractory lock so crisp trap/pop snares
+        // trigger cleanly once per hit without double-firing on adjacent 10 ms ticks!
+        let snareContribution: Float
+        if effectiveRhythmOnset > 0 {
+            snareContribution = studioOut.snareFlux * 0.92
+        } else if (now - lastRhythmOnsetTime) > 0.075 && studioOut.snareFlux > 0.22 {
+            snareContribution = studioOut.snareFlux * 0.92
+            lastRhythmOnsetTime = now
+        } else {
+            snareContribution = 0
+        }
+        let fusedRhythmOnset = min(1.0, max(effectiveRhythmOnset, snareContribution))
+        let fusedRhythmEnergy = min(1.0, max(rhythmNorm, studioOut.snareFlux * 0.75))
+
+        let beatOut = beatGrid.update(
+            now: now,
+            dt: dt,
+            beatOnset: max(effectiveKickOnset, fusedRhythmOnset * 0.65),
+            offbeatOnset: max(studioOut.hiHatShimmer, fusedRhythmOnset)
+        )
+
+        let highBandNorm = min(1.0, powerBandRMS(power2048, binRange(2000, 8000)) * 2.0 / max(midAgcPeak, 0.012))
+        let dropOut = dropDynamics.update(DropDynamicsInput(
+            now: now,
+            dt: dt,
+            highBandNorm: highBandNorm,
+            subNorm: effectiveSub,
+            kickNorm: effectiveKick,
+            macroEnergy: macroEnergy,
+            bassCentroidHz: smoothCentroidHz,
+            beatConfidence: beatOut.beatConfidence,
+            beatPhase: beatOut.beatPhase,
+            dropBloom: dropBloomValue
+        ))
+
+        let vibratoOut = vibratoTracker.update(now: now, dt: dt, pitchHz: trackedF0, voiced: isVoiced)
+
+        // Lightweight dialog estimate for VibeIntelligence even when Cinema DSP is OFF
+        let intelDialogMask: Float
+        if runCinemaDSP {
+            intelDialogMask = cinemaDialogMaskOut
+        } else {
+            let speechE = powerBandTotal(power2048, binRange(260, 3000))
+            let lowE = powerBandTotal(power2048, binRange(28, 150))
+            let ratio = speechE / max(lowE, 1e-5)
+            intelDialogMask = (ratio > 2.4 && effectiveKick < 0.20) ? 0.15 : 1.0
+        }
+
+        let scene = intelligence.update(VibeIntelligenceInput(
+            dt: dt,
+            subBass: effectiveSub,
+            kickAvg: kickAvg,
+            kickOnset: effectiveKickOnset,
+            rhythmEnergy: fusedRhythmEnergy,
+            vocalEnergy: runVocalDSP ? vocalNorm : (1.0 - intelDialogMask) * midHarmonyNorm,
+            vocalTonality: vocalTonality,
+            cinemaLFE: runCinemaDSP ? cinemaLFENorm : (powerBandTotal(power2048, binRange(26, 78)) / max(agcPeak, 0.04)),
+            cinemaDialogMask: intelDialogMask,
+            stereoWidth: studioOut.stereoWidth,
+            harmonicWarmth: studioOut.harmonicWarmth,
+            onsetDensity: beatOut.onsetDensity,
+            guitarCrunch: studioOut.guitarCrunch,
+            orchestralSwell: studioOut.orchestralSwell,
+            ambientDriftRaw: studioOut.ambientDriftRaw,
+            climaxLift: dropOut.climaxLift,
+            beatBPM: beatOut.beatBPM,
+            isSilent: false
+        ))
+
+        // Apply strict VibeIntelligence genre-isolation gates (#65–#70, Section 3.0 #4)
+        let gatedGuitarCrunch = studioOut.guitarCrunch * scene.rockMetalWeight
+        let gatedOrchestralSwell = studioOut.orchestralSwell * scene.orchestralWeight
+        let gatedPluck = studioOut.pluckOnset * (1.0 - min(1.0, effectiveKickOnset * 2.0))
+        var gatedAmbientDrift: Float = 0
+        if scene.ambientWeight > 0.05 && studioOut.ambientDriftRaw > 0.05 {
+            ambientLFOPhase += Double(dt) * 0.75 * 2.0 * .pi // 0.75 Hz organic drift (0.4–1.2 Hz band)
+            if ambientLFOPhase > 2.0 * .pi { ambientLFOPhase -= 2.0 * .pi }
+            let lfo = Float(0.5 + 0.5 * sin(ambientLFOPhase))
+            gatedAmbientDrift = min(1.0, studioOut.ambientDriftRaw * scene.ambientWeight * (0.45 + 0.55 * lfo))
+        }
+
+        // 6. Symmetrical 21-bar visualizer (ONLY when popover open -> 0 allocs when closed!)
         if computeSpectrum {
             let halfBars = visualBars.count / 2
             let centerIdx = halfBars
@@ -3310,7 +3007,9 @@ final class AudioAnalyzer: @unchecked Sendable {
                     let hi = 220.0 * pow(17.5, Double(min(1.0, frac + 0.12)))
                     let loB = max(1, Int(floor(lo / binHz)))
                     let hiB = min(centerVocalFine.count - 1, max(loB + 1, Int(ceil(hi / binHz))))
-                    let rawBar = bandRMS(centerVocalFine, loB..<hiB) / max(vocalAgcPeak, 0.009) * 1.38
+                    var s: Float = 0
+                    for b in loB..<hiB { s += centerVocalFine[b] * centerVocalFine[b] }
+                    let rawBar = sqrtf(s / Float(max(1, hiB - loB))) / max(vocalAgcPeak, 0.009) * 1.38
                     let shaped = min(1.0, powf(max(0, rawBar), 0.78))
                     target = max(shaped, offset <= 3 ? max(syllableOnset, consonantEnergy * 0.7) * (1.0 - frac * 1.25) : 0)
 
@@ -3319,50 +3018,52 @@ final class AudioAnalyzer: @unchecked Sendable {
                         let subFrac = Float(offset) / 4.0
                         let lo = 28.0 * pow(7.0, Double(subFrac))
                         let hi = 28.0 * pow(7.0, Double(min(1.0, subFrac + 0.28)))
-                        let rawBar = bandRMS(magnitudes, binRange(lo, hi)) * normFactor * 1.65
-                        target = max(min(1.0, powf(max(0, rawBar), 0.85)), kickOnset * (1.0 - subFrac * 0.55))
+                        let rawBar = powerBandRMS(power2048, binRange(lo, hi)) * normFactor * 1.65
+                        target = max(min(1.0, powf(max(0, rawBar), 0.85)), effectiveKickOnset * (1.0 - subFrac * 0.55))
                     } else {
                         let vocFrac = Float(offset - 4) / Float(max(1, halfBars - 4))
                         let lo = 240.0 * pow(14.5, Double(vocFrac))
                         let hi = 240.0 * pow(14.5, Double(min(1.0, vocFrac + 0.18)))
                         let loB = max(1, Int(floor(lo / binHz)))
                         let hiB = min(centerVocalFine.count - 1, max(loB + 1, Int(ceil(hi / binHz))))
-                        let rawBar = bandRMS(centerVocalFine, loB..<hiB) / max(vocalAgcPeak, 0.009) * 1.32
+                        var s: Float = 0
+                        for b in loB..<hiB { s += centerVocalFine[b] * centerVocalFine[b] }
+                        let rawBar = sqrtf(s / Float(max(1, hiB - loB))) / max(vocalAgcPeak, 0.009) * 1.32
                         target = max(min(1.0, powf(max(0, rawBar), 0.82)), syllableOnset * 0.58)
                     }
 
                 case .cinema:
                     let lo = 28.0 * pow(14.0, Double(frac))
                     let hi = 28.0 * pow(14.0, Double(min(1.0, frac + 0.14)))
-                    let rawBar = bandRMS(magnitudes, binRange(lo, hi)) / max(cinemaAgcPeak, 0.048) * 1.45 * cinemaDialogMaskOut
+                    let rawBar = powerBandRMS(power2048, binRange(lo, hi)) / max(cinemaAgcPeak, 0.048) * 1.45 * cinemaDialogMaskOut
                     let shaped = min(1.0, powf(max(0, rawBar), 0.88))
                     target = max(shaped, offset <= 4 ? max(cinemaImpactNorm, cinemaLFENorm * 0.85) * (1.0 - frac * 1.3) : 0)
 
                 case .bass, .ringtone:
                     let lo = 28.0 * pow(22.0, Double(frac))
                     let hi = 28.0 * pow(22.0, Double(min(1.0, frac + 0.11)))
-                    let rawBar = bandRMS(magnitudes, binRange(lo, hi)) * normFactor * (1.85 - frac * 0.55)
+                    let rawBar = powerBandRMS(power2048, binRange(lo, hi)) * normFactor * (1.85 - frac * 0.55)
                     let shaped = min(1.0, powf(max(0, rawBar), 0.85))
-                    target = max(shaped, offset <= 3 ? kickOnset * (1.0 - frac * 1.5) : 0)
+                    target = max(shaped, offset <= 3 ? effectiveKickOnset * (1.0 - frac * 1.5) : 0)
                 }
 
                 let rightIdx = centerIdx + offset
                 let leftIdx  = centerIdx - offset
                 let current  = visualBars[rightIdx]
-                let coeff: Float = target > current ? 0.54 : 0.20
-                let nextVal = current + (target - current) * coeff
+                let nextVal = current + (target - current) * vibeAlpha(dt, tau: target > current ? 0.013 : 0.045)
                 visualBars[rightIdx] = nextVal
                 visualBars[leftIdx]  = nextVal
             }
         }
 
-        let frame = TactileFrame(
-            subBass: vibeSanitizeFloat(subNorm, min: 0, max: 1),
-            kickEnergy: vibeSanitizeFloat(kickNorm, min: 0, max: 1),
-            rhythmEnergy: vibeSanitizeFloat(rhythmNorm, min: 0, max: 1),
+        return TactileFrame(
+            subBass: vibeSanitizeFloat(effectiveSub, min: 0, max: 1),
+            kickEnergy: vibeSanitizeFloat(effectiveKick, min: 0, max: 1),
+            kickAvg: vibeSanitizeFloat(kickAvg, min: 0, max: 1),
+            rhythmEnergy: vibeSanitizeFloat(fusedRhythmEnergy, min: 0, max: 1),
             midHarmony: vibeSanitizeFloat(midHarmonyNorm, min: 0, max: 1),
-            kickOnset: vibeSanitizeFloat(kickOnset, min: 0, max: 1),
-            rhythmOnset: vibeSanitizeFloat(rhythmOnset, min: 0, max: 1),
+            kickOnset: vibeSanitizeFloat(effectiveKickOnset, min: 0, max: 1),
+            rhythmOnset: vibeSanitizeFloat(fusedRhythmOnset, min: 0, max: 1),
             bassCentroidHz: vibeSanitizeDouble(smoothCentroidHz, min: 30, max: 220, fallback: 78),
             dropBloom: vibeSanitizeFloat(dropBloomValue, min: 0, max: 1),
             clapOnset: vibeSanitizeFloat(clapOnset, min: 0, max: 1),
@@ -3374,7 +3075,7 @@ final class AudioAnalyzer: @unchecked Sendable {
             vocalEnergy: vibeSanitizeFloat(vocalNorm, min: 0, max: 1),
             syllableOnset: vibeSanitizeFloat(syllableOnset, min: 0, max: 1),
             vocalTonality: vibeSanitizeFloat(vocalTonality, min: 0, max: 1),
-            vocalPitchHz: vibeSanitizeDouble(trackedF0, min: 85, max: 390, fallback: 165),
+            vocalPitchHz: vibeSanitizeDouble(trackedF0, min: 75, max: 680, fallback: 165),
             isVoiced: isVoiced,
             consonantEnergy: vibeSanitizeFloat(consonantEnergy, min: 0, max: 1),
             consonantHz: vibeSanitizeDouble(consonantHz, min: 1650, max: 2380, fallback: 2050),
@@ -3387,10 +3088,42 @@ final class AudioAnalyzer: @unchecked Sendable {
             ringtoneEnergy: 0,
             ringtoneCentroidNorm: 0.5,
             ringtoneOnset: 0,
-            spectrum: computeSpectrum ? visualBars : Self.zeroSpectrum,
+            beatBPM: vibeSanitizeDouble(beatOut.beatBPM, min: 0, max: 220, fallback: 0),
+            beatPhase: vibeSanitizeFloat(beatOut.beatPhase, min: 0, max: 1),
+            isDownbeat: beatOut.isDownbeat,
+            beatConfidence: vibeSanitizeFloat(beatOut.beatConfidence, min: 0, max: 1),
+            onsetDensity: vibeSanitizeFloat(beatOut.onsetDensity, min: 0, max: 1),
+            swingRatio: vibeSanitizeFloat(beatOut.swingRatio, min: 0.5, max: 0.72, fallback: 0.5),
+            countdownPulse: vibeSanitizeFloat(dropOut.countdownPulse, min: 0, max: 1),
+            riserTension: vibeSanitizeFloat(dropOut.riserTension, min: 0, max: 1),
+            preDropSilence: dropOut.preDropSilence,
+            tapeStopDive: vibeSanitizeFloat(dropOut.tapeStopDive, min: 0, max: 1),
+            climaxLift: vibeSanitizeFloat(dropOut.climaxLift, min: 0, max: 1),
+            cymbalSatinTail: vibeSanitizeFloat(studioOut.cymbalSatinTail, min: 0, max: 1),
+            melodic808Hz: vibeSanitizeDouble(smooth808Hz, min: 60, max: 115, fallback: 78),
+            thinBassRestoration: vibeSanitizeFloat(thinBassRestoration, min: 0, max: 1),
+            subBassTightness: vibeSanitizeFloat(subBassTightness, min: 0, max: 1),
+            hiHatShimmer: vibeSanitizeFloat(studioOut.hiHatShimmer, min: 0, max: 1),
+            stereoWidth: vibeSanitizeFloat(studioOut.stereoWidth, min: 0, max: 1),
+            harmonicWarmth: vibeSanitizeFloat(studioOut.harmonicWarmth, min: 0, max: 1),
+            vibratoWave: vibeSanitizeFloat(vibratoOut, min: -1, max: 1),
+            clapBrightness: vibeSanitizeFloat(clapBrightness, min: 0, max: 1, fallback: 0.5),
+            snareFlux: vibeSanitizeFloat(studioOut.snareFlux, min: 0, max: 1),
+            guitarCrunch: vibeSanitizeFloat(gatedGuitarCrunch, min: 0, max: 1),
+            orchestralSwell: vibeSanitizeFloat(gatedOrchestralSwell, min: 0, max: 1),
+            pluckOnset: vibeSanitizeFloat(gatedPluck, min: 0, max: 1),
+            brickwallFlux: vibeSanitizeFloat(brickwallFlux, min: 0, max: 1),
+            logDrumGlideHz: vibeSanitizeDouble(logDrumGlideHzOut, min: 0, max: 150, fallback: 0),
+            ambientDrift: vibeSanitizeFloat(gatedAmbientDrift, min: 0, max: 1),
+            roomInstrumentHz: vibeSanitizeDouble(roomInstrumentHz, min: 0, max: 150, fallback: 0),
+            beatboxSnap: vibeSanitizeFloat(beatboxSnap, min: 0, max: 1),
+            scene: scene,
+            measuredDt: dt,
+            activeBluetoothDelayMs: 0,
+            sampleRateHz: rawSampleRate,
+            spectrum: computeSpectrum ? visualBars : TactileFrame.emptySpectrum,
             isSilent: false
         )
-        return frame
     }
 
     private func emitState(_ state: CaptureState) {

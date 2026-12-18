@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="VibePAD"
+VERSION="5.0.0"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 STAGING_DIR="$BUILD_DIR/.staging"
@@ -12,27 +13,61 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 MIN_MACOS="14.2"
 
+PACKAGE_V5=0
+for arg in "$@"; do
+    case "$arg" in
+        --package-v5) PACKAGE_V5=1 ;;
+    esac
+done
+
 SOURCES=(
-    "$ROOT_DIR/VibeEngine.swift"
-    "$ROOT_DIR/VibeLightEngine.swift"
-    "$ROOT_DIR/AudioAnalyzer.swift"
-    "$ROOT_DIR/VibeUpdater.swift"
-    "$ROOT_DIR/VibePADApp.swift"
+    "$ROOT_DIR/Sources/Core/VibeTypes.swift"
+    "$ROOT_DIR/Sources/Core/VibeIntelligence.swift"
+    "$ROOT_DIR/Sources/Core/VibeLink.swift"
+    "$ROOT_DIR/Sources/Audio/BeatGridAndSyncDSP.swift"
+    "$ROOT_DIR/Sources/Audio/AudioMonitors.swift"
+    "$ROOT_DIR/Sources/Audio/AudioAnalyzer.swift"
+    "$ROOT_DIR/Sources/Trackpad/VibeEngine.swift"
+    "$ROOT_DIR/Sources/Trackpad/DrawModeEngine.swift"
+    "$ROOT_DIR/Sources/Lighting/VibeLightEngine.swift"
+    "$ROOT_DIR/Sources/Monitors/SystemMonitors.swift"
+    "$ROOT_DIR/Sources/Studio/VibeStudioModels.swift"
+    "$ROOT_DIR/Sources/Telemetry/VibeTelemetryModels.swift"
+    "$ROOT_DIR/Sources/Updater/VibeUpdater.swift"
+    "$ROOT_DIR/Sources/App/VibeController.swift"
+    "$ROOT_DIR/Sources/UI/HardwareThemeComponents.swift"
+    "$ROOT_DIR/Sources/UI/VibeStudioView.swift"
+    "$ROOT_DIR/Sources/UI/VibeTelemetryView.swift"
+    "$ROOT_DIR/Sources/UI/VibePopoverView.swift"
+    "$ROOT_DIR/Sources/App/VibePADAppMain.swift"
 )
 
 FRAMEWORKS=(
     -framework AppKit
     -framework SwiftUI
     -framework CoreAudio
+    -framework CoreGraphics
+    -framework CoreText
     -framework AudioToolbox
     -framework AVFoundation
     -framework Accelerate
     -framework Carbon
+    -framework QuartzCore
     -framework ServiceManagement
     -framework IOKit
+    -framework UniformTypeIdentifiers
 )
 
-echo "==> Building $APP_NAME (Universal: arm64 + x86_64, macOS $MIN_MACOS+)"
+SWIFT_FLAGS=(
+    -O
+    -wmo
+    -parse-as-library
+    -swift-version 6
+    -strict-concurrency=complete
+    -warnings-as-errors
+)
+
+echo "==> Building $APP_NAME v$VERSION (Universal: arm64 + x86_64, Swift 6 strict concurrency, macOS $MIN_MACOS+)"
 rm -rf "$STAGING_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
@@ -41,14 +76,14 @@ ARM_BIN="$STAGING_DIR/${APP_NAME}_arm64"
 X86_BIN="$STAGING_DIR/${APP_NAME}_x86_64"
 
 echo "  • Compiling arm64..."
-swiftc -O -parse-as-library \
+swiftc "${SWIFT_FLAGS[@]}" \
     -target "arm64-apple-macosx${MIN_MACOS}" \
     "${SOURCES[@]}" \
     "${FRAMEWORKS[@]}" \
     -o "$ARM_BIN"
 
 echo "  • Compiling x86_64..."
-swiftc -O -parse-as-library \
+swiftc "${SWIFT_FLAGS[@]}" \
     -target "x86_64-apple-macosx${MIN_MACOS}" \
     "${SOURCES[@]}" \
     "${FRAMEWORKS[@]}" \
@@ -59,8 +94,13 @@ lipo -create "$ARM_BIN" "$X86_BIN" -output "$MACOS_DIR/$APP_NAME"
 rm -f "$ARM_BIN" "$X86_BIN"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
-# 2. Copy Info.plist into staging
+# 2. Copy Info.plist and bundled A25X Fonts (SIL OFL Exo 2 & Saira Condensed) into staging
 cp "$ROOT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
+if [[ -d "$ROOT_DIR/Resources/Fonts" ]]; then
+    echo "  • Bundling A25X hardware fonts (Exo 2 + Saira Condensed)..."
+    mkdir -p "$RESOURCES_DIR/Fonts"
+    cp "$ROOT_DIR/Resources/Fonts/"*.ttf "$RESOURCES_DIR/Fonts/"
+fi
 
 # 3. Build crisp AppIcon.icns + Assets.car from image.jpeg inside staging
 ICON_SRC="$ROOT_DIR/image.jpeg"
@@ -70,8 +110,6 @@ if [[ -f "$ICON_SRC" ]]; then
     ICONSET_DIR="$STAGING_DIR/AppIcon.iconset"
     mkdir -p "$ICONSET_DIR"
 
-    # Extract the inner squircle artwork cleanly onto a standard Apple 824x824 macOS icon grid
-    # (on a 1024x1024 transparent canvas) with pure black interior and crisp white outline.
     swift - "$ICON_SRC" "$ICON_PNG" <<'SWIFT'
 import AppKit
 import CoreGraphics
@@ -104,7 +142,6 @@ guard let srcCtx = CGContext(
 srcCtx.interpolationQuality = .high
 srcCtx.draw(cgImg, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
 
-// 1. Flood-fill from outer corners to find and remove the outer charcoal frame around the white squircle
 var visited = [Bool](repeating: false, count: srcW * srcH)
 var queue = [Int]()
 queue.reserveCapacity(srcW * srcH / 2)
@@ -156,7 +193,6 @@ while head < queue.count {
     if y < srcH - 1 { enqueue(x, y + 1) }
 }
 
-// 2. Measure the bounding box of the non-transparent squircle artwork
 var minX = srcW, maxX = 0, minY = srcH, maxY = 0
 for y in 0..<srcH {
     for x in 0..<srcW {
@@ -179,7 +215,6 @@ let cropRect = CGRect(
 )
 guard let croppedCG = cleanCG.cropping(to: cropRect) else { exit(1) }
 
-// 3. Composite onto a standard 1024x1024 macOS icon grid (840x840 centered, aspect-fit)
 let outSize = 1024
 let outBytesPerRow = outSize * 4
 var outPixels = [UInt8](repeating: 0, count: outSize * outBytesPerRow)
@@ -225,8 +260,6 @@ SWIFT
     sips -z 512 512   "$ICON_PNG" --out "$ICONSET_DIR/icon_512x512.png"    >/dev/null
     cp "$ICON_PNG"                      "$ICONSET_DIR/icon_512x512@2x.png"
 
-    # Compile Assets.car via actool when Xcode is available so modern macOS IconServices
-    # (Finder, Spotlight, Login Items, Privacy & Security) resolves the icon cleanly.
     if xcrun --find actool >/dev/null 2>&1; then
         echo "  • Compiling Assets.car..."
         XCASSETS_DIR="$STAGING_DIR/Assets.xcassets"
@@ -273,13 +306,29 @@ JSON
             --output-partial-info-plist "$STAGING_DIR/asset_info.plist" >/dev/null
     fi
 
-    # Write full 10-size AppIcon.icns AFTER actool (actool strips higher sizes from its .icns)
     iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 fi
 
-# 4. Ad-hoc sign inside staging BEFORE moving to final destination (prevents Finder from caching an incomplete icon)
-echo "  • Signing bundle (ad-hoc)..."
-codesign --force --deep --sign - "$STAGING_APP" >/dev/null 2>&1
+# 4. VP-4 Persistent Code Signing (Preserves macOS TCC System Audio & Mic permissions across rebuilds)
+SIGN_IDENTITY=""
+if [[ -x "$ROOT_DIR/scripts/ensure_local_signer.sh" ]]; then
+    "$ROOT_DIR/scripts/ensure_local_signer.sh" --ensure >/dev/null 2>&1 || true
+    ID_LINE="$(security find-identity -v -p codesigning 2>/dev/null | grep -E 'Developer ID Application|Apple Development|VibePAD Local Signer' | head -n 1 || true)"
+    if [[ -n "$ID_LINE" ]]; then
+        SIGN_IDENTITY="$(printf '%s\n' "$ID_LINE" | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-F]+)[[:space:]]+".*".*$/\1/')"
+    fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "  • Signing bundle with persistent identity ($SIGN_IDENTITY)..."
+    if ! codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.vibepad.app" "$STAGING_APP" >/dev/null 2>&1; then
+        echo "  • Falling back to stable-requirement ad-hoc signing..."
+        codesign --force --deep --sign - --identifier "com.vibepad.app" -r='designated => identifier "com.vibepad.app"' "$STAGING_APP" >/dev/null 2>&1
+    fi
+else
+    echo "  • Signing bundle (stable-requirement ad-hoc)..."
+    codesign --force --deep --sign - --identifier "com.vibepad.app" -r='designated => identifier "com.vibepad.app"' "$STAGING_APP" >/dev/null 2>&1
+fi
 
 # 5. Atomic swap into build/VibePAD.app and refresh LaunchServices & Finder icon cache
 rm -rf "$APP_BUNDLE"
@@ -292,6 +341,30 @@ if [[ -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 osascript -e "tell application \"Finder\" to update POSIX file \"$APP_BUNDLE\"" >/dev/null 2>&1 || true
+
+# 6. Optional V5/ Release Packaging (.app, .zip, .dmg, SHA256SUMS.txt)
+if [[ "$PACKAGE_V5" -eq 1 ]]; then
+    V5_DIR="$ROOT_DIR/V5"
+    ZIP_NAME="VibePAD-v${VERSION}.zip"
+    DMG_NAME="VibePAD-v${VERSION}.dmg"
+    echo "  • Packaging V5/ release artifacts..."
+    rm -rf "$V5_DIR"
+    mkdir -p "$V5_DIR"
+    cp -R "$APP_BUNDLE" "$V5_DIR/VibePAD.app"
+
+    ditto -c -k --sequesterRsrc --keepParent "$V5_DIR/VibePAD.app" "$V5_DIR/$ZIP_NAME"
+
+    DMG_STAGE="$BUILD_DIR/.dmg_stage"
+    rm -rf "$DMG_STAGE"
+    mkdir -p "$DMG_STAGE"
+    cp -R "$V5_DIR/VibePAD.app" "$DMG_STAGE/VibePAD.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    hdiutil create -volname "VibePAD V5" -srcfolder "$DMG_STAGE" -ov -format UDZO "$V5_DIR/$DMG_NAME" >/dev/null
+    rm -rf "$DMG_STAGE"
+
+    (cd "$V5_DIR" && shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt)
+    echo "  ✓ Packaged $V5_DIR ($ZIP_NAME, $DMG_NAME, SHA256SUMS.txt)"
+fi
 
 echo ""
 echo "✓ Built successfully: $APP_BUNDLE"

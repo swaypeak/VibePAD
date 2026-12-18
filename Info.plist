@@ -2,10 +2,31 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>ATSApplicationFontsPath</key>
+    <string>Fonts</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
     <string>VibePAD</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>vibepad</string>
+            </array>
+            <key>CFBundleTypeName</key>
+            <string>VibePAD Studio Rig Preset</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Owner</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.vibepad.preset</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleExecutable</key>
     <string>VibePAD</string>
     <key>CFBundleIconFile</key>
@@ -21,9 +42,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>4.0.0</string>
+    <string>5.0.0</string>
     <key>CFBundleVersion</key>
-    <string>15</string>
+    <string>1</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key>
@@ -40,5 +61,30 @@
     <false/>
     <key>NSSupportsSuddenTermination</key>
     <false/>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.json</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeDescription</key>
+            <string>VibePAD Studio Rig Preset</string>
+            <key>UTTypeIdentifier</key>
+            <string>com.vibepad.preset</string>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>vibepad</string>
+                </array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>application/vnd.vibepad.preset+json</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
