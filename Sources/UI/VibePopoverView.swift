@@ -139,12 +139,15 @@ struct VibePopoverView: View {
 
                     ThemeSwitcherCircles(selectedRaw: $themeRaw, palette: palette)
 
-                    ThemedToggle(
-                        isOn: controller.isHeaderMasterOnForCurrentSection,
-                        palette: palette,
-                        onToggle: { controller.toggleHeaderMasterForCurrentSection() }
-                    )
+                    if controller.activeSection != .telemetry {
+                        ThemedToggle(
+                            isOn: controller.isHeaderMasterOnForCurrentSection,
+                            palette: palette,
+                            onToggle: { controller.toggleHeaderMasterForCurrentSection() }
+                        )
+                    }
                 }
+                .frame(minHeight: 24)
 
             // 2. UI-1 Gliding 4-Tab Bar (Vibe Haptics · Vibe Light · Vibe Studio · Telemetry)
             SectionPillSwitcher(

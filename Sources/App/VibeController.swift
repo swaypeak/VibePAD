@@ -873,7 +873,8 @@ final class VibeController: ObservableObject {
                 activateStudioRig(editingStudioRig)
             }
         case .telemetry:
-            toggleEnabled(withFeedback: true)
+            // Telemetry is a passive live diagnostic console with no on/off switch
+            break
         }
     }
 
@@ -882,7 +883,7 @@ final class VibeController: ObservableObject {
         case .vibeHaptics: return isEnabled || isDrawMode
         case .vibeLight:   return keyboardLightEnabled
         case .vibeStudio:  return activeStudioRigID != nil
-        case .telemetry:   return isEnabled || isDrawMode || keyboardLightEnabled
+        case .telemetry:   return false
         }
     }
 
